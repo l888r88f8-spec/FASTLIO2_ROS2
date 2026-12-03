@@ -1,0 +1,15 @@
+/**:
+  ros__parameters:
+    map_frame: map
+    initial_pose_topic: /initialpose
+    registration_hz: 1.0
+    tracking_failure_limit: 3
+    scan_timeout_s: 1.5
+    rough_scan_resolution: 0.25
+    rough_map_resolution: 0.35
+    rough_max_iteration: 15
+    rough_score_thresh: 0.30
+    refine_scan_resolution: 0.15
+    refine_map_resolution: 0.20
+    refine_max_iteration: 25
+    refine_score_thresh: 0.15

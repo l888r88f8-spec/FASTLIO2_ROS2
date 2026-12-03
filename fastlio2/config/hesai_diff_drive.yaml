@@ -1,0 +1,32 @@
+lidar_type: hesai
+lidar_topic: /diff_drive/lidar/points
+imu_topic: /diff_drive/imu/data
+body_frame: diff_drive/fastlio_imu
+world_frame: diff_drive/fastlio_odom
+scan_lines: 16
+horizon_scan: 3000
+print_time_cost: false
+
+lidar_filter_num: 1
+lidar_min_range: 0.5
+lidar_max_range: 60.0
+scan_resolution: 0.15
+map_resolution: 0.3
+cube_len: 300
+det_range: 60
+move_thresh: 1.5
+
+na: 0.01
+ng: 0.01
+nba: 0.0001
+nbg: 0.0001
+imu_init_num: 20
+near_search_num: 5
+ieskf_max_iter: 5
+gravity_align: true
+esti_il: false
+
+# 雷达坐标到 IMU 坐标的变换。
+r_il: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+t_il: [0.0, 0.0, 0.19]
+lidar_cov_inv: 1000.0

@@ -1,0 +1,681 @@
+#include <rclcpp/rclcpp.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/point.hpp>
+#include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/transform_listener.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_eigen/tf2_eigen.hpp>
+#include <atomic>
+#include <optional>
+#include <message_filters/subscriber.h>
+#include <message_filters/synchronizer.h>
+#include <message_filters/sync_policies/approximate_time.h>
+#include <message_filters/sync_policies/exact_time.h>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <pcl_conversions/pcl_conversions.h>
+#include <visualization_msgs/msg/marker_array.hpp>
+#include <visualization_msgs/msg/marker.hpp>
+#include <queue>
+#include <cstdlib>
+#include <filesystem>
+#include "pgos/commons.h"
+#include "pgos/simple_pgo.h"
+#include "ring_plane_export.h"
+#include "map_export.h"
+#include "interface/srv/save_maps.hpp"
+#include <lio_sam_hesai/srv/save_map_options.hpp>
+#include <pcl/io/io.h>
+#include <fstream>
+#include <yaml-cpp/yaml.h>
+
+using namespace std::chrono_literals;
+using ApproximatePolicy = message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::PointCloud2, nav_msgs::msg::Odometry>;
+using ExactPolicy = message_filters::sync_policies::ExactTime<sensor_msgs::msg::PointCloud2, nav_msgs::msg::Odometry>;
+
+namespace {
+std::vector<std::uint32_t> projectionCells(const sensor_msgs::msg::PointCloud2 &cloud)
+{
+    const auto field = std::find_if(cloud.fields.begin(), cloud.fields.end(), [](const auto &entry) {
+        return entry.name == "projection_cell";
+    });
+    if (cloud.is_bigendian || cloud.height != 1 || cloud.width == 0 ||
+        field == cloud.fields.end() || field->datatype != sensor_msgs::msg::PointField::UINT32 ||
+        field->count != 1 || field->offset + sizeof(std::uint32_t) > cloud.point_step ||
+        cloud.data.size() < static_cast<std::size_t>(cloud.width) * cloud.point_step)
+        throw std::invalid_argument("Invalid Hesai keyframe projection field");
+    sensor_msgs::PointCloud2ConstIterator<std::uint32_t> cell(cloud, "projection_cell");
+    std::vector<std::uint32_t> indices;
+    indices.reserve(cloud.width);
+    for (std::size_t i = 0; i < cloud.width; ++i, ++cell)
+        indices.push_back(*cell);
+    return indices;
+}
+
+void downsample(CloudType &cloud, double resolution)
+{
+    if (cloud.empty() || resolution == 0.0)
+        return;
+    pcl::VoxelGrid<PointType> filter;
+    filter.setLeafSize(resolution, resolution, resolution);
+    filter.setInputCloud(CloudType::ConstPtr(new CloudType(std::move(cloud))));
+    filter.filter(cloud);
+}
+}  // namespace
+
+struct NodeConfig
+{
+    std::string cloud_topic = "/lio/body_cloud";
+    std::string odom_topic = "/lio/odom";
+    std::string map_frame = "map";
+    std::string local_frame = "lidar";
+};
+
+struct NodeState
+{
+    std::mutex message_mutex;
+    std::queue<CloudWithPose> cloud_buffer;
+    double last_message_time = -1.0;
+};
+
+class PGONode : public rclcpp::Node
+{
+public:
+    PGONode() : Node("pgo_node")
+    {
+        RCLCPP_INFO(this->get_logger(), "PGO node started");
+        loadParameters();
+        m_pgo = std::make_shared<SimplePGO>(m_pgo_config);
+        rclcpp::QoS qos = rclcpp::QoS(10);
+        m_cloud_sub.subscribe(this, m_node_config.cloud_topic, qos.get_rmw_qos_profile());
+        m_odom_sub.subscribe(this, m_node_config.odom_topic, qos.get_rmw_qos_profile());
+        m_loop_marker_pub = this->create_publisher<visualization_msgs::msg::MarkerArray>("/pgo/loop_markers", 10000);
+        m_tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(*this);
+        const rcl_jump_threshold_t rewind{false, {0}, {-1}};
+        m_clock_jump = get_clock()->create_jump_callback(
+            nullptr, [this](const rcl_time_jump_t &) {m_clock_rewound = true;}, rewind);
+        configureSynchronizer();
+        m_timer = this->create_wall_timer(50ms, std::bind(&PGONode::timerCB, this));
+        m_save_map_srv = this->create_service<interface::srv::SaveMaps>("/pgo/save_maps", std::bind(&PGONode::saveMapsCB, this, std::placeholders::_1, std::placeholders::_2));
+        if (m_ring_plane)
+        {
+            m_global_preview_pub = create_publisher<sensor_msgs::msg::PointCloud2>("global_map", 1);
+            m_ground_preview_pub = create_publisher<sensor_msgs::msg::PointCloud2>("ground_map", 1);
+            m_map_path_pub = create_publisher<nav_msgs::msg::Path>("map_path", 1);
+            m_map_odom_pub = create_publisher<nav_msgs::msg::Odometry>("map_odom", 10);
+            m_registered_scan_pub = create_publisher<sensor_msgs::msg::PointCloud2>("current_lidar", 5);
+            m_base_odom_pub = create_publisher<nav_msgs::msg::Odometry>("base_odom", 10);
+            m_base_frame = declare_parameter<std::string>("base_frame", "");
+            m_lidar_frame = declare_parameter<std::string>("lidar_frame", "");
+            m_mapping_base_frame = declare_parameter<std::string>("mapping_base_frame", "");
+            m_mapping_lidar_frame = declare_parameter<std::string>("mapping_lidar_frame", "");
+            if (!m_mapping_base_frame.empty())
+            {
+                m_tf_buffer = std::make_unique<tf2_ros::Buffer>(get_clock());
+                m_tf_listener = std::make_unique<tf2_ros::TransformListener>(*m_tf_buffer);
+            }
+            m_preview_timer = create_wall_timer(1s, std::bind(&PGONode::publishPreview, this));
+            m_save_options = create_service<lio_sam_hesai::srv::SaveMapOptions>(
+                "/pgo/save_map_options", std::bind(&PGONode::saveWebMap, this, std::placeholders::_1, std::placeholders::_2));
+        }
+    }
+
+    void configureSynchronizer()
+    {
+        m_exact_sync.reset();
+        m_sync.reset();
+        const auto callback = std::bind(&PGONode::syncCB, this, std::placeholders::_1, std::placeholders::_2);
+        if (m_ring_plane)
+        {
+            m_exact_sync = std::make_shared<message_filters::Synchronizer<ExactPolicy>>(
+                ExactPolicy(10), m_cloud_sub, m_odom_sub);
+            m_exact_sync->registerCallback(callback);
+        }
+        else
+        {
+            m_sync = std::make_shared<message_filters::Synchronizer<ApproximatePolicy>>(
+                ApproximatePolicy(10), m_cloud_sub, m_odom_sub);
+            m_sync->setAgePenalty(0.1);
+            m_sync->registerCallback(callback);
+        }
+    }
+
+    void loadParameters()
+    {
+        this->declare_parameter("config_path", "");
+        std::string config_path;
+        this->get_parameter<std::string>("config_path", config_path);
+        YAML::Node config = YAML::LoadFile(config_path);
+        if (!config)
+        {
+            RCLCPP_WARN(this->get_logger(), "FAIL TO LOAD YAML FILE!");
+            return;
+        }
+        RCLCPP_INFO(this->get_logger(), "LOAD FROM YAML CONFIG PATH: %s", config_path.c_str());
+        m_node_config.cloud_topic = config["cloud_topic"].as<std::string>();
+        m_node_config.odom_topic = config["odom_topic"].as<std::string>();
+        m_node_config.map_frame = config["map_frame"].as<std::string>();
+        m_node_config.local_frame = config["local_frame"].as<std::string>();
+        const auto ring_plane = config["ring_plane"];
+        if (ring_plane && ring_plane["mode"].as<std::string>("off") == "export")
+        {
+            const auto lio_config_path = this->declare_parameter<std::string>("lio_config_path", "");
+            const auto lio_config = YAML::LoadFile(lio_config_path);
+            m_ring_plane = std::make_unique<RingPlaneExport>(ring_plane, lio_config);
+            m_node_config.local_frame = lio_config["world_frame"].as<std::string>();
+        }
+
+        m_pgo_config.key_pose_delta_deg = config["key_pose_delta_deg"].as<double>();
+        m_pgo_config.key_pose_delta_trans = config["key_pose_delta_trans"].as<double>();
+        m_pgo_config.loop_search_radius = config["loop_search_radius"].as<double>();
+        m_pgo_config.loop_time_tresh = config["loop_time_tresh"].as<double>();
+        m_pgo_config.loop_score_tresh = config["loop_score_tresh"].as<double>();
+        m_pgo_config.loop_submap_half_range = config["loop_submap_half_range"].as<int>();
+        m_pgo_config.submap_resolution = config["submap_resolution"].as<double>();
+        m_pgo_config.min_loop_detect_duration = config["min_loop_detect_duration"].as<double>();
+    }
+    void syncCB(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud_msg, const nav_msgs::msg::Odometry::ConstSharedPtr &odom_msg)
+    {
+        if (m_clock_rewound)
+            return;
+        std::lock_guard<std::mutex> lock(m_state.message_mutex);
+        CloudWithPose cp;
+        if (m_ring_plane)
+        {
+            if (cloud_msg->header.frame_id != odom_msg->child_frame_id ||
+                odom_msg->header.frame_id != m_node_config.local_frame)
+            {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "Hesai cloud and odometry frames do not match");
+                return;
+            }
+            try
+            {
+                cp.projection_cells = projectionCells(*cloud_msg);
+            }
+            catch (const std::invalid_argument &error)
+            {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "%s", error.what());
+                return;
+            }
+            m_body_frame = odom_msg->child_frame_id;
+        }
+        cp.pose.setTime(cloud_msg->header.stamp.sec, cloud_msg->header.stamp.nanosec);
+        if (cp.pose.second < m_state.last_message_time)
+        {
+            RCLCPP_WARN(this->get_logger(), "Received out of order message");
+            return;
+        }
+        m_state.last_message_time = cp.pose.second;
+
+        cp.pose.r = Eigen::Quaterniond(odom_msg->pose.pose.orientation.w,
+                                       odom_msg->pose.pose.orientation.x,
+                                       odom_msg->pose.pose.orientation.y,
+                                       odom_msg->pose.pose.orientation.z)
+                        .toRotationMatrix();
+        cp.pose.t = V3D(odom_msg->pose.pose.position.x, odom_msg->pose.pose.position.y, odom_msg->pose.pose.position.z);
+        cp.cloud = CloudType::Ptr(new CloudType);
+        pcl::fromROSMsg(*cloud_msg, *cp.cloud);
+        if (!cp.cloud->empty())
+            m_state.cloud_buffer.push(std::move(cp));
+    }
+
+    void sendBroadCastTF(builtin_interfaces::msg::Time &time)
+    {
+        geometry_msgs::msg::TransformStamped transformStamped;
+        transformStamped.header.frame_id = m_node_config.map_frame;
+        transformStamped.child_frame_id = m_node_config.local_frame;
+        transformStamped.header.stamp = time;
+        Eigen::Quaterniond q(m_pgo->offsetR());
+        V3D t = m_pgo->offsetT();
+        transformStamped.transform.translation.x = t.x();
+        transformStamped.transform.translation.y = t.y();
+        transformStamped.transform.translation.z = t.z();
+        transformStamped.transform.rotation.x = q.x();
+        transformStamped.transform.rotation.y = q.y();
+        transformStamped.transform.rotation.z = q.z();
+        transformStamped.transform.rotation.w = q.w();
+        m_tf_broadcaster->sendTransform(transformStamped);
+    }
+
+    void publishLoopMarkers(builtin_interfaces::msg::Time &time)
+    {
+        if (m_loop_marker_pub->get_subscription_count() == 0)
+            return;
+        if (m_pgo->historyPairs().size() == 0)
+            return;
+
+        visualization_msgs::msg::MarkerArray marker_array;
+        visualization_msgs::msg::Marker nodes_marker;
+        visualization_msgs::msg::Marker edges_marker;
+        nodes_marker.header.frame_id = m_node_config.map_frame;
+        nodes_marker.header.stamp = time;
+        nodes_marker.ns = "pgo_nodes";
+        nodes_marker.id = 0;
+        nodes_marker.type = visualization_msgs::msg::Marker::SPHERE_LIST;
+        nodes_marker.action = visualization_msgs::msg::Marker::ADD;
+        nodes_marker.pose.orientation.w = 1.0;
+        nodes_marker.scale.x = 0.3;
+        nodes_marker.scale.y = 0.3;
+        nodes_marker.scale.z = 0.3;
+        nodes_marker.color.r = 1.0;
+        nodes_marker.color.g = 0.8;
+        nodes_marker.color.b = 0.0;
+        nodes_marker.color.a = 1.0;
+
+        edges_marker.header.frame_id = m_node_config.map_frame;
+        edges_marker.header.stamp = time;
+        edges_marker.ns = "pgo_edges";
+        edges_marker.id = 1;
+        edges_marker.type = visualization_msgs::msg::Marker::LINE_LIST;
+        edges_marker.action = visualization_msgs::msg::Marker::ADD;
+        edges_marker.pose.orientation.w = 1.0;
+        edges_marker.scale.x = 0.1;
+        edges_marker.color.r = 0.0;
+        edges_marker.color.g = 0.8;
+        edges_marker.color.b = 0.0;
+        edges_marker.color.a = 1.0;
+
+        std::vector<KeyPoseWithCloud> &poses = m_pgo->keyPoses();
+        std::vector<std::pair<size_t, size_t>> &pairs = m_pgo->historyPairs();
+        for (size_t i = 0; i < pairs.size(); i++)
+        {
+            size_t i1 = pairs[i].first;
+            size_t i2 = pairs[i].second;
+            geometry_msgs::msg::Point p1, p2;
+            p1.x = poses[i1].t_global.x();
+            p1.y = poses[i1].t_global.y();
+            p1.z = poses[i1].t_global.z();
+
+            p2.x = poses[i2].t_global.x();
+            p2.y = poses[i2].t_global.y();
+            p2.z = poses[i2].t_global.z();
+
+            nodes_marker.points.push_back(p1);
+            nodes_marker.points.push_back(p2);
+            edges_marker.points.push_back(p1);
+            edges_marker.points.push_back(p2);
+        }
+
+        marker_array.markers.push_back(nodes_marker);
+        marker_array.markers.push_back(edges_marker);
+        m_loop_marker_pub->publish(marker_array);
+    }
+
+    void timerCB()
+    {
+        resetAfterClockRewind();
+        if (m_state.cloud_buffer.size() == 0)
+            return;
+        CloudWithPose cp = m_state.cloud_buffer.front();
+        // 清理队列
+        {
+            std::lock_guard<std::mutex>(m_state.message_mutex);
+            while (!m_state.cloud_buffer.empty())
+            {
+                m_state.cloud_buffer.pop();
+            }
+        }
+        builtin_interfaces::msg::Time cur_time;
+        cur_time.sec = cp.pose.sec;
+        cur_time.nanosec = cp.pose.nsec;
+        m_latest_stamp = cur_time;
+        if (!m_pgo->addKeyPose(cp))
+        {
+            sendBroadCastTF(cur_time);
+            publishCorrectedScan(cp);
+            return;
+        }
+
+        m_pgo->searchForLoopPairs();
+
+        m_pgo->smoothAndUpdate();
+
+        sendBroadCastTF(cur_time);
+        publishCorrectedScan(cp);
+
+        publishLoopMarkers(cur_time);
+    }
+
+    void resetAfterClockRewind()
+    {
+        if (!m_clock_rewound.exchange(false))
+            return;
+        configureSynchronizer();
+        m_pgo = std::make_shared<SimplePGO>(m_pgo_config);
+        m_state.cloud_buffer = {};
+        m_state.last_message_time = -1.0;
+        m_latest_stamp = {};
+        m_saved_ground.clear();
+        m_has_saved_ground = false;
+        m_body_frame.clear();
+        visualization_msgs::msg::MarkerArray markers;
+        visualization_msgs::msg::Marker clear;
+        clear.action = visualization_msgs::msg::Marker::DELETEALL;
+        markers.markers.push_back(clear);
+        m_loop_marker_pub->publish(markers);
+        if (m_global_preview_pub)
+        {
+            publishPreviewCloud(CloudType{}, *m_global_preview_pub);
+            publishPreviewCloud(CloudType{}, *m_ground_preview_pub);
+            nav_msgs::msg::Path path;
+            path.header.frame_id = m_node_config.map_frame;
+            m_map_path_pub->publish(path);
+        }
+        RCLCPP_INFO(get_logger(), "Simulation clock reset. Starting a new pose graph.");
+    }
+
+    void publishCorrectedScan(const CloudWithPose &scan)
+    {
+        if (!m_map_odom_pub)
+            return;
+        const auto &pose = scan.pose;
+        Eigen::Isometry3d map_from_body = Eigen::Isometry3d::Identity();
+        map_from_body.linear() = m_pgo->offsetR() * pose.r;
+        map_from_body.translation() = m_pgo->offsetR() * pose.t + m_pgo->offsetT();
+        nav_msgs::msg::Odometry message;
+        message.header.frame_id = m_node_config.map_frame;
+        message.header.stamp = m_latest_stamp;
+        message.child_frame_id = m_body_frame;
+        message.pose.pose = tf2::toMsg(map_from_body);
+        publishMappingBase(message, map_from_body);
+        m_map_odom_pub->publish(message);
+
+        if (m_registered_scan_pub->get_subscription_count() > 0)
+        {
+            CloudType registered;
+            pcl::transformPointCloud(*scan.cloud, registered, map_from_body.matrix().cast<float>().eval());
+            publishPreviewCloud(registered, *m_registered_scan_pub);
+        }
+    }
+
+    void publishMappingBase(const nav_msgs::msg::Odometry &body,
+                            const Eigen::Isometry3d &map_from_body)
+    {
+        if (!m_tf_buffer)
+            return;
+        if (!m_base_from_lidar)
+        {
+            try
+            {
+                m_base_from_lidar = tf2::transformToEigen(
+                    m_tf_buffer->lookupTransform(m_base_frame, m_lidar_frame, tf2::TimePointZero));
+            }
+            catch (const tf2::TransformException &error)
+            {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000,
+                                     "Waiting for base-to-lidar TF for mapping: %s", error.what());
+                return;
+            }
+        }
+
+        const Eigen::Isometry3d map_from_base =
+            map_from_body * m_ring_plane->imuFromLidar() * m_base_from_lidar->inverse();
+        auto map_base = tf2::eigenToTransform(map_from_base);
+        map_base.header = body.header;
+        map_base.child_frame_id = m_mapping_base_frame;
+        auto base_lidar = tf2::eigenToTransform(*m_base_from_lidar);
+        base_lidar.header.stamp = body.header.stamp;
+        base_lidar.header.frame_id = m_mapping_base_frame;
+        base_lidar.child_frame_id = m_mapping_lidar_frame;
+        m_tf_broadcaster->sendTransform(
+            std::vector<geometry_msgs::msg::TransformStamped>{map_base, base_lidar});
+
+        auto base = body;
+        base.child_frame_id = m_mapping_base_frame;
+        base.pose.pose = tf2::toMsg(map_from_base);
+        m_base_odom_pub->publish(base);
+    }
+
+    void publishPreview()
+    {
+        resetAfterClockRewind();
+        const auto &keyframes = m_pgo->keyPoses();
+        if (keyframes.empty())
+            return;
+        if (m_map_path_pub->get_subscription_count())
+        {
+            nav_msgs::msg::Path path;
+            path.header.frame_id = m_node_config.map_frame;
+            path.header.stamp = m_latest_stamp;
+            path.poses.reserve(keyframes.size());
+            for (const auto &keyframe : keyframes)
+            {
+                geometry_msgs::msg::PoseStamped pose;
+                pose.header.frame_id = path.header.frame_id;
+                pose.header.stamp = rclcpp::Time(static_cast<std::int64_t>(keyframe.time * 1e9));
+                pose.pose.position.x = keyframe.t_global.x();
+                pose.pose.position.y = keyframe.t_global.y();
+                pose.pose.position.z = keyframe.t_global.z();
+                const Eigen::Quaterniond orientation(keyframe.r_global);
+                pose.pose.orientation.x = orientation.x();
+                pose.pose.orientation.y = orientation.y();
+                pose.pose.orientation.z = orientation.z();
+                pose.pose.orientation.w = orientation.w();
+                path.poses.push_back(std::move(pose));
+            }
+            m_map_path_pub->publish(path);
+        }
+        if (m_global_preview_pub->get_subscription_count())
+        {
+            std::size_t total = 0;
+            for (const auto &keyframe : keyframes)
+                total += keyframe.body_cloud->size();
+            constexpr std::size_t max_points = 80000;
+            const auto stride = std::max<std::size_t>(1, (total + max_points - 1) / max_points);
+            CloudType preview;
+            preview.reserve(std::min(total, max_points));
+            std::size_t offset = 0;
+            for (const auto &keyframe : keyframes)
+            {
+                for (std::size_t i = (stride - offset % stride) % stride; i < keyframe.body_cloud->size(); i += stride)
+                {
+                    PointType point = (*keyframe.body_cloud)[i];
+                    const V3D global = keyframe.r_global * point.getVector3fMap().cast<double>() + keyframe.t_global;
+                    point.getVector3fMap() = global.cast<float>();
+                    preview.push_back(point);
+                }
+                offset += keyframe.body_cloud->size();
+            }
+            publishPreviewCloud(preview, *m_global_preview_pub);
+        }
+        if (m_ground_preview_pub->get_subscription_count() && m_has_saved_ground)
+            publishPreviewCloud(m_saved_ground, *m_ground_preview_pub);
+    }
+
+    void publishPreviewCloud(const CloudType &cloud, rclcpp::Publisher<sensor_msgs::msg::PointCloud2> &publisher)
+    {
+        sensor_msgs::msg::PointCloud2 message;
+        pcl::toROSMsg(cloud, message);
+        message.header.frame_id = m_node_config.map_frame;
+        message.header.stamp = m_latest_stamp;
+        publisher.publish(message);
+    }
+
+    std::pair<CloudType, CloudType> buildMaps(bool include_ground)
+    {
+        std::pair<CloudType, CloudType> maps;
+        for (const auto &keyframe : m_pgo->keyPoses())
+        {
+            CloudType transformed;
+            pcl::transformPointCloud(*keyframe.body_cloud, transformed, keyframe.t_global,
+                                     Eigen::Quaterniond(keyframe.r_global));
+            maps.first += transformed;
+            if (include_ground)
+                m_ring_plane->appendGround(keyframe, maps.second);
+        }
+        return maps;
+    }
+
+    void saveWebMap(const std::shared_ptr<lio_sam_hesai::srv::SaveMapOptions::Request> request,
+                    std::shared_ptr<lio_sam_hesai::srv::SaveMapOptions::Response> response)
+    {
+        namespace fs = std::filesystem;
+        try
+        {
+            resetAfterClockRewind();
+            if (request->save_tiled_map)
+                throw std::invalid_argument("FAST-LIO2 saves ordinary PCD maps; clear the tiled-map option");
+            if (m_pgo->keyPoses().empty())
+                throw std::runtime_error("No keyframes to save");
+            const fs::path target = fs::path(request->destination).lexically_normal();
+            const char *home = std::getenv("HOME");
+            if (!target.is_absolute() || target == target.root_path() ||
+                (home && fs::weakly_canonical(target) == fs::weakly_canonical(home)) ||
+                fs::is_symlink(fs::symlink_status(target)) || !fs::is_directory(target.parent_path()))
+                throw std::invalid_argument("Map destination must name a directory under an existing parent");
+            auto [global, ground] = buildMaps(true);
+            if (!std::isfinite(request->resolution) || !std::isfinite(request->ground_resolution))
+                throw std::invalid_argument("Map resolutions must be finite");
+            downsample(global, request->resolution < 0.0 ? 0.2 : request->resolution);
+            downsample(ground, request->ground_resolution < 0.0 ? 0.05 : request->ground_resolution);
+            fs::create_directory(target);
+            writeHesaiMaps(target, global, ground);
+            updateSavedGround(std::move(ground));
+            response->success = true;
+            response->message = fs::canonical(target).string();
+        }
+        catch (const std::exception &error)
+        {
+            response->success = false;
+            response->message = error.what();
+        }
+    }
+
+    void updateSavedGround(CloudType ground)
+    {
+        const auto step = std::max<std::size_t>(1, (ground.size() + 79999) / 80000);
+        for (std::size_t i = 0; i * step < ground.size(); ++i)
+            ground[i] = ground[i * step];
+        ground.resize((ground.size() + step - 1) / step);
+        m_saved_ground = std::move(ground);
+        m_has_saved_ground = true;
+    }
+
+    void saveMapsCB(const std::shared_ptr<interface::srv::SaveMaps::Request> request, std::shared_ptr<interface::srv::SaveMaps::Response> response)
+    {
+        resetAfterClockRewind();
+        if (!std::filesystem::is_directory(request->file_path))
+        {
+            response->success = false;
+            response->message = request->file_path + " IS NOT EXISTS!";
+            return;
+        }
+
+        if (m_pgo->keyPoses().size() == 0)
+        {
+            response->success = false;
+            response->message = "NO POSES!";
+            return;
+        }
+
+        std::filesystem::path p_dir(request->file_path);
+        std::filesystem::path patches_dir = p_dir / "patches";
+        std::filesystem::path poses_txt_path = p_dir / "poses.txt";
+        std::filesystem::path map_path = p_dir / (m_ring_plane ? "GlobalMap.pcd" : "map.pcd");
+        try
+        {
+            auto [global, ground] = buildMaps(static_cast<bool>(m_ring_plane));
+            if (m_ring_plane)
+            {
+                writeHesaiMaps(p_dir, global, ground);
+                updateSavedGround(std::move(ground));
+            }
+            else
+                writePcd(map_path, global);
+        }
+        catch (const std::exception &error)
+        {
+            response->success = false;
+            response->message = error.what();
+            return;
+        }
+
+        if (request->save_patches)
+        {
+            if (std::filesystem::exists(patches_dir))
+            {
+                std::filesystem::remove_all(patches_dir);
+            }
+
+            std::filesystem::create_directories(patches_dir);
+
+            if (std::filesystem::exists(poses_txt_path))
+            {
+                std::filesystem::remove(poses_txt_path);
+            }
+            RCLCPP_INFO(this->get_logger(), "Patches Path: %s", patches_dir.string().c_str());
+        }
+        RCLCPP_INFO(this->get_logger(), "SAVE MAP TO %s", map_path.string().c_str());
+
+        if (request->save_patches)
+        {
+            std::ofstream txt_file(poses_txt_path);
+            if (!txt_file)
+            {
+                response->success = false;
+                response->message = "Could not save keyframe poses";
+                return;
+            }
+            for (size_t i = 0; i < m_pgo->keyPoses().size(); i++)
+            {
+                const auto &keyframe = m_pgo->keyPoses()[i];
+                std::string patch_name = std::to_string(i) + ".pcd";
+                std::filesystem::path patch_path = patches_dir / patch_name;
+                if (pcl::io::savePCDFileBinary(patch_path.string(), *keyframe.body_cloud) != 0)
+                {
+                    response->success = false;
+                    response->message = "Could not save keyframe " + patch_name;
+                    return;
+                }
+                Eigen::Quaterniond q(keyframe.r_global);
+                V3D t = keyframe.t_global;
+                txt_file << patch_name << " " << t.x() << " " << t.y() << " " << t.z() << " " << q.w() << " " << q.x() << " " << q.y() << " " << q.z() << std::endl;
+            }
+        }
+        response->success = true;
+        response->message = "SAVE SUCCESS!";
+    }
+
+private:
+    NodeConfig m_node_config;
+    Config m_pgo_config;
+    std::unique_ptr<RingPlaneExport> m_ring_plane;
+    NodeState m_state;
+    std::shared_ptr<SimplePGO> m_pgo;
+    rclcpp::TimerBase::SharedPtr m_timer;
+    rclcpp::TimerBase::SharedPtr m_preview_timer;
+    builtin_interfaces::msg::Time m_latest_stamp;
+    std::string m_body_frame;
+    CloudType m_saved_ground;
+    bool m_has_saved_ground = false;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_global_preview_pub;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_ground_preview_pub;
+    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr m_map_path_pub;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr m_map_odom_pub;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr m_base_odom_pub;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_registered_scan_pub;
+    std::string m_base_frame, m_lidar_frame, m_mapping_base_frame, m_mapping_lidar_frame;
+    std::optional<Eigen::Isometry3d> m_base_from_lidar;
+    std::unique_ptr<tf2_ros::Buffer> m_tf_buffer;
+    std::unique_ptr<tf2_ros::TransformListener> m_tf_listener;
+    std::atomic_bool m_clock_rewound{false};
+    rclcpp::JumpHandler::SharedPtr m_clock_jump;
+    rclcpp::Service<lio_sam_hesai::srv::SaveMapOptions>::SharedPtr m_save_options;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr m_loop_marker_pub;
+    rclcpp::Service<interface::srv::SaveMaps>::SharedPtr m_save_map_srv;
+    message_filters::Subscriber<sensor_msgs::msg::PointCloud2> m_cloud_sub;
+    message_filters::Subscriber<nav_msgs::msg::Odometry> m_odom_sub;
+    std::shared_ptr<tf2_ros::TransformBroadcaster> m_tf_broadcaster;
+    std::shared_ptr<message_filters::Synchronizer<ApproximatePolicy>> m_sync;
+    std::shared_ptr<message_filters::Synchronizer<ExactPolicy>> m_exact_sync;
+};
+
+int main(int argc, char **argv)
+{
+    rclcpp::init(argc, argv);
+    rclcpp::spin(std::make_shared<PGONode>());
+    rclcpp::shutdown();
+    return 0;
+}
