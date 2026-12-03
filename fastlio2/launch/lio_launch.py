@@ -1,6 +1,8 @@
 import launch
 import launch_ros.actions
-from launch.substitutions import PathJoinSubstitution
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -11,19 +13,22 @@ def generate_launch_description():
     )
 
     config_path = PathJoinSubstitution(
-        [FindPackageShare("fastlio2"), "config", "lio.yaml"]
+        [FindPackageShare("fastlio2"), "config", "hesai.yaml"]
     )
 
 
     return launch.LaunchDescription(
         [
+            DeclareLaunchArgument("config_path", default_value=config_path),
             launch_ros.actions.Node(
                 package="fastlio2",
                 namespace="fastlio2",
                 executable="lio_node",
                 name="lio_node",
                 output="screen",
-                parameters=[{"config_path": config_path.perform(launch.LaunchContext())}]
+                parameters=[{
+                    "config_path": ParameterValue(LaunchConfiguration("config_path"), value_type=str)
+                }],
             ),
             launch_ros.actions.Node(
                 package="rviz2",

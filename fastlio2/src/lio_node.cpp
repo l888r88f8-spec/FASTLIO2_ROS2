@@ -6,12 +6,12 @@
 #include <memory>
 #include <iostream>
 #include <chrono>
+#include <stdexcept>
 #include <thread>
 // #include <filesystem>
 #include <rclcpp/rclcpp.hpp>
 #include <atomic>
 #include <sensor_msgs/msg/imu.hpp>
-#include <livox_ros_driver2/msg/custom_msg.hpp>
 
 #include "utils.h"
 #include "hesai_scan.h"
@@ -29,11 +29,10 @@
 using namespace std::chrono_literals;
 struct NodeConfig
 {
-    std::string imu_topic = "/livox/imu";
-    std::string lidar_topic = "/livox/lidar";
-    std::string body_frame = "body";
-    std::string world_frame = "lidar";
-    std::string lidar_type = "livox";
+    std::string imu_topic;
+    std::string lidar_topic;
+    std::string body_frame;
+    std::string world_frame;
     int scan_lines = 16;
     int horizon_scan = 1800;
     bool print_time_cost = false;
@@ -58,10 +57,9 @@ public:
         m_publish_tf = declare_parameter<bool>("publish_tf", true);
 
         m_imu_sub = this->create_subscription<sensor_msgs::msg::Imu>(m_node_config.imu_topic, rclcpp::SensorDataQoS().keep_last(200), std::bind(&LIONode::imuCB, this, std::placeholders::_1));
-        if (m_node_config.lidar_type == "hesai")
-            m_hesai_sub = this->create_subscription<sensor_msgs::msg::PointCloud2>(m_node_config.lidar_topic, rclcpp::SensorDataQoS(), std::bind(&LIONode::hesaiCB, this, std::placeholders::_1));
-        else
-            m_lidar_sub = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(m_node_config.lidar_topic, 10, std::bind(&LIONode::lidarCB, this, std::placeholders::_1));
+        m_hesai_sub = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+            m_node_config.lidar_topic, rclcpp::SensorDataQoS(),
+            std::bind(&LIONode::hesaiCB, this, std::placeholders::_1));
 
         m_body_cloud_pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("body_cloud", 10);
         m_world_cloud_pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("world_cloud", 10);
@@ -102,11 +100,8 @@ public:
         this->get_parameter<std::string>("config_path", config_path);
 
         YAML::Node config = YAML::LoadFile(config_path);
-        if (!config)
-        {
-            RCLCPP_WARN(this->get_logger(), "FAIL TO LOAD YAML FILE!");
-            return;
-        }
+        if (!config.IsMap())
+            throw std::invalid_argument("FAST-LIO2 configuration must contain a YAML map");
 
         RCLCPP_INFO(this->get_logger(), "LOAD FROM YAML CONFIG PATH: %s", config_path.c_str());
 
@@ -115,9 +110,8 @@ public:
         m_node_config.body_frame = config["body_frame"].as<std::string>();
         m_node_config.world_frame = config["world_frame"].as<std::string>();
         m_node_config.print_time_cost = config["print_time_cost"].as<bool>();
-        m_node_config.lidar_type = config["lidar_type"].as<std::string>("livox");
-        if (m_node_config.lidar_type != "hesai" && m_node_config.lidar_type != "livox")
-            throw std::invalid_argument("lidar_type must be hesai or livox");
+        if (config["lidar_type"].as<std::string>("hesai") != "hesai")
+            throw std::invalid_argument("FAST-LIO2 requires lidar_type: hesai");
         m_node_config.scan_lines = config["scan_lines"].as<int>(16);
         m_node_config.horizon_scan = config["horizon_scan"].as<int>(1800);
         if (m_node_config.scan_lines < 2 || m_node_config.scan_lines > 256 ||
@@ -154,10 +148,9 @@ public:
     void imuCB(const sensor_msgs::msg::Imu::SharedPtr msg)
     {
         double timestamp = Utils::getSec(msg->header);
-        const double acceleration_scale = m_node_config.lidar_type == "hesai" ? 1.0 : 10.0;
-        const V3D acc(msg->linear_acceleration.x * acceleration_scale,
-                      msg->linear_acceleration.y * acceleration_scale,
-                      msg->linear_acceleration.z * acceleration_scale);
+        const V3D acc(msg->linear_acceleration.x,
+                      msg->linear_acceleration.y,
+                      msg->linear_acceleration.z);
         const V3D gyro(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
         bool out_of_order = false;
         bool ready = false;
@@ -177,18 +170,6 @@ public:
         if (ready)
             m_state_cv.notify_one();
     }
-    void lidarCB(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg)
-    {
-        CloudType::Ptr cloud = Utils::livox2PCL(msg, m_builder_config.lidar_filter_num, m_builder_config.lidar_min_range, m_builder_config.lidar_max_range);
-        if (cloud->empty())
-            return;
-        std::sort(cloud->points.begin(), cloud->points.end(), [](const PointType &a, const PointType &b) {
-            return a.curvature < b.curvature;
-        });
-        const auto start = Utils::getSec(msg->header);
-        enqueueScan({start, start + cloud->points.back().curvature / 1000.0, cloud, {}});
-    }
-
     void hesaiCB(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
     {
         try
@@ -440,7 +421,6 @@ private:
     std::uint64_t m_reset_epoch = 0;
     std::uint64_t m_applied_reset_epoch = 0;
     std::thread m_worker_thread;
-    rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr m_lidar_sub;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr m_hesai_sub;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr m_imu_sub;
 
@@ -464,7 +444,17 @@ private:
 int main(int argc, char **argv)
 {
     rclcpp::init(argc, argv);
-    auto node = std::make_shared<LIONode>();
+    std::shared_ptr<LIONode> node;
+    try
+    {
+        node = std::make_shared<LIONode>();
+    }
+    catch (const std::exception &error)
+    {
+        RCLCPP_ERROR(rclcpp::get_logger("lio_node"), "%s", error.what());
+        rclcpp::shutdown();
+        return 1;
+    }
     rclcpp::spin(node);
     node->stopWorker();
     node.reset();

@@ -15,30 +15,12 @@ pcl
 Eigen
 sophus
 gtsam
-livox_ros_driver2
 ```
 
 ## 详细说明
-### 1.编译 LIVOX-SDK2
-```shell
-git clone https://github.com/Livox-SDK/Livox-SDK2.git
-cd ./Livox-SDK2/
-mkdir build
-cd build
-cmake .. && make -j
-sudo make install
-```
+FAST-LIO2 接收 Hesai 驱动发布的 `sensor_msgs/PointCloud2`。阿克曼车使用 `fastlio2/config/hesai.yaml`，差速车使用 `fastlio2/config/hesai_diff_drive.yaml`。
 
-### 2.编译 livox_ros_driver2
-```shell
-mkdir -r ws_livox/src
-git clone https://github.com/Livox-SDK/livox_ros_driver2.git ws_livox/src/livox_ros_driver2
-cd ws_livox/src/livox_ros_driver2
-source /opt/ros/humble/setup.sh
-./build.sh humble
-```
-
-### 3.编译 Sophus
+### 编译 Sophus
 ```shell
 git clone https://github.com/strasdat/Sophus.git
 cd Sophus
