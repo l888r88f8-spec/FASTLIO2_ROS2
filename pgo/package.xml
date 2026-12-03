@@ -6,6 +6,7 @@
   <description>TODO: Package description</description>
   <maintainer email="2605400720@qq.com">zhouzhou</maintainer>
   <license>MIT</license>
+  <license>BSD-3-Clause</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
@@ -20,7 +21,6 @@
   <depend>geometry_msgs</depend>
   <depend>visualization_msgs</depend>
   <depend>interface</depend>
-  <build_depend>lio_sam_hesai</build_depend>
   <depend>opencv</depend>
   <depend>GTSAM</depend>
 

@@ -1,7 +1,7 @@
 #pragma once
 
 #include <yaml-cpp/yaml.h>
-#include "lio_sam/current_ground_segmenter.h"
+#include "ground_segmentation.h"
 #include "pgos/simple_pgo.h"
 
 class RingPlaneExport
@@ -12,7 +12,7 @@ public:
     Eigen::Isometry3d imuFromLidar() const;
 
 private:
-    GroundSegmentationConfig config_;
+    pgo::GroundSegmentationConfig config_;
     int rows_;
     int columns_;
     M3D imu_from_lidar_rotation_;

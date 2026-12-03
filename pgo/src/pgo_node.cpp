@@ -25,13 +25,14 @@
 #include "pgos/simple_pgo.h"
 #include "ring_plane_export.h"
 #include "map_export.h"
+#include "interface/srv/save_map_options.hpp"
 #include "interface/srv/save_maps.hpp"
-#include <lio_sam_hesai/srv/save_map_options.hpp>
 #include <pcl/io/io.h>
 #include <fstream>
 #include <yaml-cpp/yaml.h>
 
 using namespace std::chrono_literals;
+using SaveMapOptions = interface::srv::SaveMapOptions;
 using ApproximatePolicy = message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::PointCloud2, nav_msgs::msg::Odometry>;
 using ExactPolicy = message_filters::sync_policies::ExactTime<sensor_msgs::msg::PointCloud2, nav_msgs::msg::Odometry>;
 
@@ -117,7 +118,7 @@ public:
                 m_tf_listener = std::make_unique<tf2_ros::TransformListener>(*m_tf_buffer);
             }
             m_preview_timer = create_wall_timer(1s, std::bind(&PGONode::publishPreview, this));
-            m_save_options = create_service<lio_sam_hesai::srv::SaveMapOptions>(
+            m_save_options = create_service<SaveMapOptions>(
                 "/pgo/save_map_options", std::bind(&PGONode::saveWebMap, this, std::placeholders::_1, std::placeholders::_2));
         }
     }
@@ -508,8 +509,8 @@ public:
         return maps;
     }
 
-    void saveWebMap(const std::shared_ptr<lio_sam_hesai::srv::SaveMapOptions::Request> request,
-                    std::shared_ptr<lio_sam_hesai::srv::SaveMapOptions::Response> response)
+    void saveWebMap(const std::shared_ptr<SaveMapOptions::Request> request,
+                    std::shared_ptr<SaveMapOptions::Response> response)
     {
         namespace fs = std::filesystem;
         try
@@ -662,7 +663,7 @@ private:
     std::unique_ptr<tf2_ros::TransformListener> m_tf_listener;
     std::atomic_bool m_clock_rewound{false};
     rclcpp::JumpHandler::SharedPtr m_clock_jump;
-    rclcpp::Service<lio_sam_hesai::srv::SaveMapOptions>::SharedPtr m_save_options;
+    rclcpp::Service<SaveMapOptions>::SharedPtr m_save_options;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr m_loop_marker_pub;
     rclcpp::Service<interface::srv::SaveMaps>::SharedPtr m_save_map_srv;
     message_filters::Subscriber<sensor_msgs::msg::PointCloud2> m_cloud_sub;

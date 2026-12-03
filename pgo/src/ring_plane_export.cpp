@@ -23,7 +23,6 @@ RingPlaneExport::RingPlaneExport(const YAML::Node &settings, const YAML::Node &l
         std::abs(imu_from_lidar_rotation_.determinant() - 1.0) > 1e-6)
         throw std::invalid_argument("Invalid lidar-to-IMU extrinsics");
 
-    config_.mode = "export";
     config_.scan_start_index = settings["scan_start_index"].as<int>(config_.scan_start_index);
     config_.scan_end_index = settings["scan_end_index"].as<int>(config_.scan_end_index);
     config_.angle_threshold_deg = settings["angle_threshold_deg"].as<double>(config_.angle_threshold_deg);
@@ -48,12 +47,12 @@ void RingPlaneExport::appendGround(const KeyPoseWithCloud &keyframe, CloudType &
     const V3D lidar_translation = -lidar_from_imu * imu_from_lidar_translation_;
     pcl::transformPointCloud(*keyframe.body_cloud, lidar_cloud, lidar_translation,
                              Eigen::Quaterniond(lidar_from_imu));
-    const auto result = lio_sam_hesai::SegmentProjectedGround(
+    const auto ground = pgo::segmentProjectedGround(
         config_, lidar_cloud, keyframe.projection_cells, rows_, columns_);
     const M3D map_from_lidar = keyframe.r_global * imu_from_lidar_rotation_;
     const V3D map_translation = keyframe.r_global * imu_from_lidar_translation_ + keyframe.t_global;
     CloudType transformed;
-    pcl::transformPointCloud(result.ground, transformed, map_translation,
+    pcl::transformPointCloud(ground, transformed, map_translation,
                              Eigen::Quaterniond(map_from_lidar));
     ground_map += transformed;
 }

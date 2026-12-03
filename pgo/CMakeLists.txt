@@ -33,7 +33,6 @@ find_package(PCL REQUIRED)
 find_package(interface REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core)
-find_package(lio_sam_hesai REQUIRED)
 
 
 
@@ -45,15 +44,14 @@ include_directories(
 set(SRC_LIST src/pgos/commons.cpp
              src/pgos/simple_pgo.cpp)
 
-set(LIO_SAM_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../lio_sam_hesai")
-add_executable(pgo_node src/pgo_node.cpp src/ring_plane_export.cpp src/map_export.cpp ${SRC_LIST}
-  "${LIO_SAM_SOURCE_DIR}/src/ground/current_ground_segmenter.cpp")
-target_include_directories(pgo_node PRIVATE "${LIO_SAM_SOURCE_DIR}/include")
-ament_target_dependencies(pgo_node rclcpp std_msgs sensor_msgs nav_msgs message_filters pcl_conversions tf2_ros tf2_eigen geometry_msgs visualization_msgs interface GTSAM lio_sam_hesai)
+add_executable(pgo_node src/pgo_node.cpp src/ring_plane_export.cpp src/map_export.cpp
+  src/ground_segmentation.cpp ${SRC_LIST})
+ament_target_dependencies(pgo_node rclcpp std_msgs sensor_msgs nav_msgs message_filters pcl_conversions tf2_ros tf2_eigen geometry_msgs visualization_msgs interface GTSAM)
 target_link_libraries(pgo_node ${PCL_LIBRARIES} ${OpenCV_LIBS} gtsam yaml-cpp)
 
 
 install(TARGETS pgo_node DESTINATION lib/${PROJECT_NAME})
+install(FILES LICENSE LICENSE.ground_segmentation DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY rviz DESTINATION share/${PROJECT_NAME})

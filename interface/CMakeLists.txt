@@ -12,6 +12,7 @@ find_package(rosidl_default_generators REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/SaveMaps.srv"
+  "srv/SaveMapOptions.srv"
   "srv/Relocalize.srv"
   "srv/IsValid.srv"
   "srv/RefineMap.srv"

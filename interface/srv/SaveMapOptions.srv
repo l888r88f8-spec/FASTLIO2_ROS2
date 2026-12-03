@@ -1,0 +1,8 @@
+string destination
+float32 resolution
+float32 ground_resolution
+bool save_ground_map
+bool save_tiled_map
+---
+bool success
+string message
