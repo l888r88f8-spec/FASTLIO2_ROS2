@@ -26,7 +26,7 @@ ieskf_max_iter: 5
 gravity_align: true
 esti_il: false
 
-# 雷达坐标到 IMU 坐标的变换。
+# 雷达坐标到 IMU 坐标的变换（ackermann/imu_link -> ackermann/lidar_link 实测 TF: z = 0.10 m）。
 r_il: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-t_il: [0.0, 0.0, 0.19]
+t_il: [0.0, 0.0, 0.10]
 lidar_cov_inv: 1000.0
