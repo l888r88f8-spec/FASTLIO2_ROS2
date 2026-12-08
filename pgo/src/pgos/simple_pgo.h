@@ -76,4 +76,5 @@ private:
     gtsam::Values m_initial_values;
     gtsam::NonlinearFactorGraph m_graph;
     pcl::IterativeClosestPoint<PointType, PointType> m_icp;
+    double m_last_loop_attempt_time = -1.0;
 };

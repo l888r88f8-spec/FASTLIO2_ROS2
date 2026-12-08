@@ -98,6 +98,11 @@ void IMUProcessor::undistort(SyncPackage &package)
     m_last_imu = m_imu_cache.back();
     m_last_propagate_end_time = propagate_time_end;
 
+    // Skip per-point deskewing when all points share one capture timestamp
+    // (e.g. instantaneous simulated scans) or when the cloud is empty.
+    if (propagate_time_end <= cloud_time_begin || package.cloud->empty())
+        return;
+
     M3D cur_r_wi = m_kf->x().r_wi;
     V3D cur_t_wi = m_kf->x().t_wi;
     M3D cur_r_il = m_kf->x().r_il;

@@ -9,7 +9,11 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_eigen/tf2_eigen.hpp>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <optional>
+#include <thread>
 #include <message_filters/subscriber.h>
 #include <message_filters/synchronizer.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -89,7 +93,7 @@ public:
         RCLCPP_INFO(this->get_logger(), "PGO node started");
         loadParameters();
         m_pgo = std::make_shared<SimplePGO>(m_pgo_config);
-        rclcpp::QoS qos = rclcpp::QoS(10);
+        rclcpp::QoS qos = rclcpp::QoS(30);
         m_cloud_sub.subscribe(this, m_node_config.cloud_topic, qos.get_rmw_qos_profile());
         m_odom_sub.subscribe(this, m_node_config.odom_topic, qos.get_rmw_qos_profile());
         m_loop_marker_pub = this->create_publisher<visualization_msgs::msg::MarkerArray>("/pgo/loop_markers", 10000);
@@ -117,10 +121,26 @@ public:
                 m_tf_buffer = std::make_unique<tf2_ros::Buffer>(get_clock());
                 m_tf_listener = std::make_unique<tf2_ros::TransformListener>(*m_tf_buffer);
             }
-            m_preview_timer = create_wall_timer(1s, std::bind(&PGONode::publishPreview, this));
             m_save_options = create_service<SaveMapOptions>(
                 "/pgo/save_map_options", std::bind(&PGONode::saveWebMap, this, std::placeholders::_1, std::placeholders::_2));
         }
+        m_opt_thread = std::thread(&PGONode::optWorkerLoop, this);
+    }
+
+    ~PGONode() override
+    {
+        stopOptWorker();
+    }
+
+    void stopOptWorker()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_opt_mutex);
+            m_stop_opt = true;
+        }
+        m_opt_cv.notify_all();
+        if (m_opt_thread.joinable())
+            m_opt_thread.join();
     }
 
     void configureSynchronizer()
@@ -131,13 +151,13 @@ public:
         if (m_ring_plane)
         {
             m_exact_sync = std::make_shared<message_filters::Synchronizer<ExactPolicy>>(
-                ExactPolicy(10), m_cloud_sub, m_odom_sub);
+                ExactPolicy(30), m_cloud_sub, m_odom_sub);
             m_exact_sync->registerCallback(callback);
         }
         else
         {
             m_sync = std::make_shared<message_filters::Synchronizer<ApproximatePolicy>>(
-                ApproximatePolicy(10), m_cloud_sub, m_odom_sub);
+                ApproximatePolicy(30), m_cloud_sub, m_odom_sub);
             m_sync->setAgePenalty(0.1);
             m_sync->registerCallback(callback);
         }
@@ -222,17 +242,29 @@ public:
             m_state.cloud_buffer.push(std::move(cp));
     }
 
-    void sendBroadCastTF(builtin_interfaces::msg::Time &time)
+    std::pair<M3D, V3D> cachedOffset() const
     {
+        std::lock_guard<std::mutex> lock(m_offset_mutex);
+        return {m_cached_offset_r, m_cached_offset_t};
+    }
+
+    builtin_interfaces::msg::Time latestStamp() const
+    {
+        std::lock_guard<std::mutex> lock(m_offset_mutex);
+        return m_latest_stamp;
+    }
+
+    void sendBroadCastTF(const builtin_interfaces::msg::Time &time)
+    {
+        const auto [offset_r, offset_t] = cachedOffset();
         geometry_msgs::msg::TransformStamped transformStamped;
         transformStamped.header.frame_id = m_node_config.map_frame;
         transformStamped.child_frame_id = m_node_config.local_frame;
         transformStamped.header.stamp = time;
-        Eigen::Quaterniond q(m_pgo->offsetR());
-        V3D t = m_pgo->offsetT();
-        transformStamped.transform.translation.x = t.x();
-        transformStamped.transform.translation.y = t.y();
-        transformStamped.transform.translation.z = t.z();
+        Eigen::Quaterniond q(offset_r);
+        transformStamped.transform.translation.x = offset_t.x();
+        transformStamped.transform.translation.y = offset_t.y();
+        transformStamped.transform.translation.z = offset_t.z();
         transformStamped.transform.rotation.x = q.x();
         transformStamped.transform.rotation.y = q.y();
         transformStamped.transform.rotation.z = q.z();
@@ -307,12 +339,12 @@ public:
     void timerCB()
     {
         resetAfterClockRewind();
-        if (m_state.cloud_buffer.size() == 0)
-            return;
-        CloudWithPose cp = m_state.cloud_buffer.front();
-        // 清理队列
+        CloudWithPose cp;
         {
-            std::lock_guard<std::mutex>(m_state.message_mutex);
+            std::lock_guard<std::mutex> lock(m_state.message_mutex);
+            if (m_state.cloud_buffer.empty())
+                return;
+            cp = std::move(m_state.cloud_buffer.back());
             while (!m_state.cloud_buffer.empty())
             {
                 m_state.cloud_buffer.pop();
@@ -321,22 +353,115 @@ public:
         builtin_interfaces::msg::Time cur_time;
         cur_time.sec = cp.pose.sec;
         cur_time.nanosec = cp.pose.nsec;
-        m_latest_stamp = cur_time;
-        if (!m_pgo->addKeyPose(cp))
         {
-            sendBroadCastTF(cur_time);
-            publishCorrectedScan(cp);
-            return;
+            std::lock_guard<std::mutex> lock(m_offset_mutex);
+            m_latest_stamp = cur_time;
         }
 
-        m_pgo->searchForLoopPairs();
-
-        m_pgo->smoothAndUpdate();
-
+        // Main thread only publishes fresh TF and registered scan using the cached
+        // loop-closure offset; heavy keyframe ICP and GTSAM updates run on m_opt_thread.
         sendBroadCastTF(cur_time);
-        publishCorrectedScan(cp);
+        publishCorrectedScan(cp, cur_time);
 
-        publishLoopMarkers(cur_time);
+        {
+            std::lock_guard<std::mutex> lock(m_opt_mutex);
+            constexpr std::size_t max_opt_queue = 64;
+            while (m_opt_queue.size() >= max_opt_queue)
+                m_opt_queue.pop_front();
+            m_opt_queue.push_back(std::move(cp));
+        }
+        m_opt_cv.notify_one();
+    }
+
+    void optWorkerLoop()
+    {
+        auto last_preview = std::chrono::steady_clock::now();
+        while (true)
+        {
+            CloudWithPose cp;
+            bool has_work = false;
+            bool do_reset = false;
+            std::uint64_t target_epoch = m_applied_reset_epoch;
+            {
+                std::unique_lock<std::mutex> lock(m_opt_mutex);
+                m_opt_cv.wait_for(lock, 200ms, [&]() {
+                    return m_stop_opt || m_reset_epoch != m_applied_reset_epoch || !m_opt_queue.empty();
+                });
+                if (m_stop_opt)
+                    return;
+                if (m_reset_epoch != m_applied_reset_epoch)
+                {
+                    do_reset = true;
+                    target_epoch = m_reset_epoch;
+                    m_opt_queue.clear();
+                }
+                else if (!m_opt_queue.empty())
+                {
+                    cp = std::move(m_opt_queue.front());
+                    m_opt_queue.pop_front();
+                    has_work = true;
+                }
+            }
+
+            if (do_reset)
+            {
+                std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
+                m_pgo = std::make_shared<SimplePGO>(m_pgo_config);
+                {
+                    std::lock_guard<std::mutex> off_lock(m_offset_mutex);
+                    m_cached_offset_r.setIdentity();
+                    m_cached_offset_t.setZero();
+                    m_latest_stamp = builtin_interfaces::msg::Time{};
+                }
+                m_saved_ground.clear();
+                m_has_saved_ground = false;
+                visualization_msgs::msg::MarkerArray markers;
+                visualization_msgs::msg::Marker clear;
+                clear.action = visualization_msgs::msg::Marker::DELETEALL;
+                markers.markers.push_back(clear);
+                m_loop_marker_pub->publish(markers);
+                if (m_global_preview_pub)
+                {
+                    const auto stamp = latestStamp();
+                    publishPreviewCloud(CloudType{}, *m_global_preview_pub, stamp);
+                    publishPreviewCloud(CloudType{}, *m_ground_preview_pub, stamp);
+                    nav_msgs::msg::Path path;
+                    path.header.frame_id = m_node_config.map_frame;
+                    m_map_path_pub->publish(path);
+                }
+                m_applied_reset_epoch = target_epoch;
+                last_preview = std::chrono::steady_clock::now();
+                RCLCPP_INFO(get_logger(), "Simulation clock reset. Starting a new pose graph.");
+                continue;
+            }
+
+            if (has_work)
+            {
+                std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
+                if (m_pgo->addKeyPose(cp))
+                {
+                    m_pgo->searchForLoopPairs();
+                    m_pgo->smoothAndUpdate();
+                    {
+                        std::lock_guard<std::mutex> off_lock(m_offset_mutex);
+                        m_cached_offset_r = m_pgo->offsetR();
+                        m_cached_offset_t = m_pgo->offsetT();
+                    }
+                    builtin_interfaces::msg::Time cur_time;
+                    cur_time.sec = cp.pose.sec;
+                    cur_time.nanosec = cp.pose.nsec;
+                    publishLoopMarkers(cur_time);
+                }
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            if (m_ring_plane && now - last_preview >= 2s)
+            {
+                last_preview = now;
+                std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
+                publishPreviewLocked();
+            }
+        }
     }
 
     void resetAfterClockRewind()
@@ -344,40 +469,38 @@ public:
         if (!m_clock_rewound.exchange(false))
             return;
         configureSynchronizer();
-        m_pgo = std::make_shared<SimplePGO>(m_pgo_config);
-        m_state.cloud_buffer = {};
-        m_state.last_message_time = -1.0;
-        m_latest_stamp = {};
-        m_saved_ground.clear();
-        m_has_saved_ground = false;
-        m_body_frame.clear();
-        visualization_msgs::msg::MarkerArray markers;
-        visualization_msgs::msg::Marker clear;
-        clear.action = visualization_msgs::msg::Marker::DELETEALL;
-        markers.markers.push_back(clear);
-        m_loop_marker_pub->publish(markers);
-        if (m_global_preview_pub)
         {
-            publishPreviewCloud(CloudType{}, *m_global_preview_pub);
-            publishPreviewCloud(CloudType{}, *m_ground_preview_pub);
-            nav_msgs::msg::Path path;
-            path.header.frame_id = m_node_config.map_frame;
-            m_map_path_pub->publish(path);
+            std::lock_guard<std::mutex> lock(m_state.message_mutex);
+            m_state.cloud_buffer = {};
+            m_state.last_message_time = -1.0;
         }
-        RCLCPP_INFO(get_logger(), "Simulation clock reset. Starting a new pose graph.");
+        {
+            std::lock_guard<std::mutex> off_lock(m_offset_mutex);
+            m_cached_offset_r.setIdentity();
+            m_cached_offset_t.setZero();
+            m_latest_stamp = builtin_interfaces::msg::Time{};
+        }
+        m_body_frame.clear();
+        {
+            std::lock_guard<std::mutex> opt_lock(m_opt_mutex);
+            m_opt_queue.clear();
+            ++m_reset_epoch;
+        }
+        m_opt_cv.notify_all();
     }
 
-    void publishCorrectedScan(const CloudWithPose &scan)
+    void publishCorrectedScan(const CloudWithPose &scan, const builtin_interfaces::msg::Time &stamp)
     {
         if (!m_map_odom_pub)
             return;
+        const auto [offset_r, offset_t] = cachedOffset();
         const auto &pose = scan.pose;
         Eigen::Isometry3d map_from_body = Eigen::Isometry3d::Identity();
-        map_from_body.linear() = m_pgo->offsetR() * pose.r;
-        map_from_body.translation() = m_pgo->offsetR() * pose.t + m_pgo->offsetT();
+        map_from_body.linear() = offset_r * pose.r;
+        map_from_body.translation() = offset_r * pose.t + offset_t;
         nav_msgs::msg::Odometry message;
         message.header.frame_id = m_node_config.map_frame;
-        message.header.stamp = m_latest_stamp;
+        message.header.stamp = stamp;
         message.child_frame_id = m_body_frame;
         message.pose.pose = tf2::toMsg(map_from_body);
         publishMappingBase(message, map_from_body);
@@ -387,7 +510,7 @@ public:
         {
             CloudType registered;
             pcl::transformPointCloud(*scan.cloud, registered, map_from_body.matrix().cast<float>().eval());
-            publishPreviewCloud(registered, *m_registered_scan_pub);
+            publishPreviewCloud(registered, *m_registered_scan_pub, stamp);
         }
     }
 
@@ -429,17 +552,17 @@ public:
         m_base_odom_pub->publish(base);
     }
 
-    void publishPreview()
+    void publishPreviewLocked()
     {
-        resetAfterClockRewind();
         const auto &keyframes = m_pgo->keyPoses();
         if (keyframes.empty())
             return;
+        const auto stamp = latestStamp();
         if (m_map_path_pub->get_subscription_count())
         {
             nav_msgs::msg::Path path;
             path.header.frame_id = m_node_config.map_frame;
-            path.header.stamp = m_latest_stamp;
+            path.header.stamp = stamp;
             path.poses.reserve(keyframes.size());
             for (const auto &keyframe : keyframes)
             {
@@ -463,7 +586,7 @@ public:
             std::size_t total = 0;
             for (const auto &keyframe : keyframes)
                 total += keyframe.body_cloud->size();
-            constexpr std::size_t max_points = 80000;
+            constexpr std::size_t max_points = 40000;
             const auto stride = std::max<std::size_t>(1, (total + max_points - 1) / max_points);
             CloudType preview;
             preview.reserve(std::min(total, max_points));
@@ -479,18 +602,19 @@ public:
                 }
                 offset += keyframe.body_cloud->size();
             }
-            publishPreviewCloud(preview, *m_global_preview_pub);
+            publishPreviewCloud(preview, *m_global_preview_pub, stamp);
         }
         if (m_ground_preview_pub->get_subscription_count() && m_has_saved_ground)
-            publishPreviewCloud(m_saved_ground, *m_ground_preview_pub);
+            publishPreviewCloud(m_saved_ground, *m_ground_preview_pub, stamp);
     }
 
-    void publishPreviewCloud(const CloudType &cloud, rclcpp::Publisher<sensor_msgs::msg::PointCloud2> &publisher)
+    void publishPreviewCloud(const CloudType &cloud, rclcpp::Publisher<sensor_msgs::msg::PointCloud2> &publisher,
+                             const builtin_interfaces::msg::Time &stamp)
     {
         sensor_msgs::msg::PointCloud2 message;
         pcl::toROSMsg(cloud, message);
         message.header.frame_id = m_node_config.map_frame;
-        message.header.stamp = m_latest_stamp;
+        message.header.stamp = stamp;
         publisher.publish(message);
     }
 
@@ -516,6 +640,7 @@ public:
         try
         {
             resetAfterClockRewind();
+            std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
             if (request->save_tiled_map)
                 throw std::invalid_argument("FAST-LIO2 saves ordinary PCD maps; clear the tiled-map option");
             if (m_pgo->keyPoses().empty())
@@ -557,6 +682,7 @@ public:
     void saveMapsCB(const std::shared_ptr<interface::srv::SaveMaps::Request> request, std::shared_ptr<interface::srv::SaveMaps::Response> response)
     {
         resetAfterClockRewind();
+        std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
         if (!std::filesystem::is_directory(request->file_path))
         {
             response->success = false;
@@ -644,10 +770,20 @@ private:
     Config m_pgo_config;
     std::unique_ptr<RingPlaneExport> m_ring_plane;
     NodeState m_state;
+    std::mutex m_pgo_mutex;
     std::shared_ptr<SimplePGO> m_pgo;
-    rclcpp::TimerBase::SharedPtr m_timer;
-    rclcpp::TimerBase::SharedPtr m_preview_timer;
+    mutable std::mutex m_offset_mutex;
+    M3D m_cached_offset_r = M3D::Identity();
+    V3D m_cached_offset_t = V3D::Zero();
     builtin_interfaces::msg::Time m_latest_stamp;
+    std::mutex m_opt_mutex;
+    std::condition_variable m_opt_cv;
+    std::deque<CloudWithPose> m_opt_queue;
+    bool m_stop_opt = false;
+    std::uint64_t m_reset_epoch = 0;
+    std::uint64_t m_applied_reset_epoch = 0;
+    std::thread m_opt_thread;
+    rclcpp::TimerBase::SharedPtr m_timer;
     std::string m_body_frame;
     CloudType m_saved_ground;
     bool m_has_saved_ground = false;
@@ -676,7 +812,10 @@ private:
 int main(int argc, char **argv)
 {
     rclcpp::init(argc, argv);
-    rclcpp::spin(std::make_shared<PGONode>());
+    auto node = std::make_shared<PGONode>();
+    rclcpp::spin(node);
+    node->stopOptWorker();
+    node.reset();
     rclcpp::shutdown();
     return 0;
 }

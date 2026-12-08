@@ -97,9 +97,12 @@ void SimplePGO::searchForLoopPairs()
         return;
     if (m_config.min_loop_detect_duration > 0.0)
     {
+        const double current_time = m_key_poses.back().time;
+        if (m_last_loop_attempt_time >= 0.0 &&
+            current_time - m_last_loop_attempt_time < m_config.min_loop_detect_duration)
+            return;
         if (m_history_pairs.size() > 0)
         {
-            double current_time = m_key_poses.back().time;
             double last_time = m_key_poses[m_history_pairs.back().second].time;
             if (current_time - last_time < m_config.min_loop_detect_duration)
                 return;
@@ -143,6 +146,8 @@ void SimplePGO::searchForLoopPairs()
 
     if (loop_idx == -1)
         return;
+
+    m_last_loop_attempt_time = last_item.time;
 
     CloudType::Ptr target_cloud = getSubMap(loop_idx, m_config.loop_submap_half_range, m_config.submap_resolution);
     CloudType::Ptr source_cloud = getSubMap(m_key_poses.size() - 1, 0, m_config.submap_resolution);

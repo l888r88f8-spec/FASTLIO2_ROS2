@@ -12,6 +12,12 @@ def generate_launch_description():
     lio_config = LaunchConfiguration('lio_config')
     pgo_config = LaunchConfiguration('pgo_config')
     use_sim_time = ParameterValue(LaunchConfiguration('use_sim'), value_type=bool)
+    fastdds_profile = EnvironmentVariable(
+        'FASTRTPS_DEFAULT_PROFILES_FILE',
+        default_value=PathJoinSubstitution([
+            FindPackageShare('localizer'), 'config', 'fastdds_shm_profile.xml',
+        ]),
+    )
 
     return LaunchDescription([
         DeclareLaunchArgument('robot', default_value='ackermann', choices=['ackermann', 'diff_drive']),
@@ -30,14 +36,18 @@ def generate_launch_description():
         DeclareLaunchArgument('use_rviz', default_value='false'),
         Node(
             package='fastlio2', executable='lio_node', namespace='fastlio2',
-            output='screen', parameters=[{
+            output='screen',
+            additional_env={'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile},
+            parameters=[{
                 'config_path': ParameterValue(lio_config, value_type=str),
                 'use_sim_time': use_sim_time,
             }],
         ),
         Node(
             package='pgo', executable='pgo_node', namespace='pgo',
-            output='screen', parameters=[{
+            output='screen',
+            additional_env={'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile},
+            parameters=[{
                 'config_path': ParameterValue(pgo_config, value_type=str),
                 'lio_config_path': ParameterValue(lio_config, value_type=str),
                 'base_frame': ParameterValue(LaunchConfiguration('base_frame'), value_type=str),
