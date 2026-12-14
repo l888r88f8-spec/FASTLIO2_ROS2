@@ -442,14 +442,19 @@ public:
                 {
                     m_pgo->searchForLoopPairs();
                     m_pgo->smoothAndUpdate();
+                    builtin_interfaces::msg::Time cur_time;
+                    cur_time.sec = cp.pose.sec;
+                    cur_time.nanosec = cp.pose.nsec;
+                    // Publish updated /pgo/map_path BEFORE switching m_cached_offset_r/t
+                    // so downstream submap mappers never fuse post-loop-closure scans
+                    // into pre-loop-closure submap anchors.
+                    if (m_ring_plane)
+                        publishMapPathLocked(cur_time);
                     {
                         std::lock_guard<std::mutex> off_lock(m_offset_mutex);
                         m_cached_offset_r = m_pgo->offsetR();
                         m_cached_offset_t = m_pgo->offsetT();
                     }
-                    builtin_interfaces::msg::Time cur_time;
-                    cur_time.sec = cp.pose.sec;
-                    cur_time.nanosec = cp.pose.nsec;
                     publishLoopMarkers(cur_time);
                 }
             }
@@ -552,35 +557,42 @@ public:
         m_base_odom_pub->publish(base);
     }
 
+    void publishMapPathLocked(const builtin_interfaces::msg::Time &stamp)
+    {
+        if (!m_map_path_pub || m_map_path_pub->get_subscription_count() == 0)
+            return;
+        const auto &keyframes = m_pgo->keyPoses();
+        if (keyframes.empty())
+            return;
+        nav_msgs::msg::Path path;
+        path.header.frame_id = m_node_config.map_frame;
+        path.header.stamp = stamp;
+        path.poses.reserve(keyframes.size());
+        for (const auto &keyframe : keyframes)
+        {
+            geometry_msgs::msg::PoseStamped pose;
+            pose.header.frame_id = path.header.frame_id;
+            pose.header.stamp = rclcpp::Time(static_cast<std::int64_t>(keyframe.time * 1e9));
+            pose.pose.position.x = keyframe.t_global.x();
+            pose.pose.position.y = keyframe.t_global.y();
+            pose.pose.position.z = keyframe.t_global.z();
+            const Eigen::Quaterniond orientation(keyframe.r_global);
+            pose.pose.orientation.x = orientation.x();
+            pose.pose.orientation.y = orientation.y();
+            pose.pose.orientation.z = orientation.z();
+            pose.pose.orientation.w = orientation.w();
+            path.poses.push_back(std::move(pose));
+        }
+        m_map_path_pub->publish(path);
+    }
+
     void publishPreviewLocked()
     {
         const auto &keyframes = m_pgo->keyPoses();
         if (keyframes.empty())
             return;
         const auto stamp = latestStamp();
-        if (m_map_path_pub->get_subscription_count())
-        {
-            nav_msgs::msg::Path path;
-            path.header.frame_id = m_node_config.map_frame;
-            path.header.stamp = stamp;
-            path.poses.reserve(keyframes.size());
-            for (const auto &keyframe : keyframes)
-            {
-                geometry_msgs::msg::PoseStamped pose;
-                pose.header.frame_id = path.header.frame_id;
-                pose.header.stamp = rclcpp::Time(static_cast<std::int64_t>(keyframe.time * 1e9));
-                pose.pose.position.x = keyframe.t_global.x();
-                pose.pose.position.y = keyframe.t_global.y();
-                pose.pose.position.z = keyframe.t_global.z();
-                const Eigen::Quaterniond orientation(keyframe.r_global);
-                pose.pose.orientation.x = orientation.x();
-                pose.pose.orientation.y = orientation.y();
-                pose.pose.orientation.z = orientation.z();
-                pose.pose.orientation.w = orientation.w();
-                path.poses.push_back(std::move(pose));
-            }
-            m_map_path_pub->publish(path);
-        }
+        publishMapPathLocked(stamp);
         if (m_global_preview_pub->get_subscription_count())
         {
             std::size_t total = 0;

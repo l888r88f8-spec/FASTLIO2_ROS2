@@ -1,6 +1,10 @@
+import os
+
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -19,6 +23,24 @@ def generate_launch_description():
         ]),
     )
 
+    online_grid_actions = []
+    try:
+        ml_share = get_package_share_directory('multilayer_exploration')
+        online_grid_launch = os.path.join(ml_share, 'launch', 'online_grid_mapping.launch.py')
+        if os.path.isfile(online_grid_launch):
+            online_grid_actions.append(
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(online_grid_launch),
+                    condition=IfCondition(LaunchConfiguration('enable_online_grid')),
+                    launch_arguments={
+                        'robot': robot,
+                        'use_sim': LaunchConfiguration('use_sim'),
+                    }.items(),
+                )
+            )
+    except PackageNotFoundError:
+        pass
+
     return LaunchDescription([
         DeclareLaunchArgument('robot', default_value='ackermann', choices=['ackermann', 'diff_drive']),
         DeclareLaunchArgument('lio_config', default_value=PathJoinSubstitution([
@@ -34,6 +56,12 @@ def generate_launch_description():
         DeclareLaunchArgument('base_frame', default_value=[robot, '/base_link']),
         DeclareLaunchArgument('lidar_frame', default_value=[robot, '/lidar_link']),
         DeclareLaunchArgument('use_rviz', default_value='false'),
+        DeclareLaunchArgument(
+            'enable_online_grid',
+            default_value='true',
+            choices=['true', 'false'],
+            description='Run real-time online multilayer Grid mapping alongside FAST-LIO2 + PGO.',
+        ),
         Node(
             package='fastlio2', executable='lio_node', namespace='fastlio2',
             output='screen',
@@ -57,6 +85,7 @@ def generate_launch_description():
                 'use_sim_time': use_sim_time,
             }],
         ),
+        *online_grid_actions,
         Node(
             package='rviz2', executable='rviz2',
             condition=IfCondition(LaunchConfiguration('use_rviz')),
