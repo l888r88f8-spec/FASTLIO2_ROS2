@@ -58,7 +58,11 @@ def generate_launch_description():
             package='fastlio2', executable='lio_node', namespace=node_namespace,
             on_exit=[EmitEvent(event=Shutdown(reason='FAST-LIO2 odometry exited'))],
             output='screen',
-            additional_env={'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile},
+            additional_env={
+                'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile,
+                'OMP_WAIT_POLICY': 'PASSIVE',
+                'GOMP_SPINCOUNT': '0',
+            },
             parameters=[{
                 'config_path': lio_config,
                 'use_sim_time': use_sim_time,

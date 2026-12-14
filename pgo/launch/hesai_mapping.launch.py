@@ -65,7 +65,11 @@ def generate_launch_description():
         Node(
             package='fastlio2', executable='lio_node', namespace='fastlio2',
             output='screen',
-            additional_env={'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile},
+            additional_env={
+                'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile,
+                'OMP_WAIT_POLICY': 'PASSIVE',
+                'GOMP_SPINCOUNT': '0',
+            },
             parameters=[{
                 'config_path': ParameterValue(lio_config, value_type=str),
                 'use_sim_time': use_sim_time,

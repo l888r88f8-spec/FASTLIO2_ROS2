@@ -26,6 +26,10 @@ def generate_launch_description():
                 executable="lio_node",
                 name="lio_node",
                 output="screen",
+                additional_env={
+                    "OMP_WAIT_POLICY": "PASSIVE",
+                    "GOMP_SPINCOUNT": "0",
+                },
                 parameters=[{
                     "config_path": ParameterValue(LaunchConfiguration("config_path"), value_type=str)
                 }],

@@ -196,6 +196,7 @@ void KD_TREE<PointType>::start_thread()
     pthread_mutex_init(&points_deleted_rebuild_mutex_lock, NULL);
     pthread_mutex_init(&working_flag_mutex, NULL);
     pthread_mutex_init(&search_flag_mutex, NULL);
+    pthread_cond_init(&rebuild_cond_, NULL);
     pthread_create(&rebuild_thread, NULL, multi_thread_ptr, (void *)this);
     printf("Multi thread started \n");
 }
@@ -206,8 +207,12 @@ void KD_TREE<PointType>::stop_thread()
     pthread_mutex_lock(&termination_flag_mutex_lock);
     termination_flag = true;
     pthread_mutex_unlock(&termination_flag_mutex_lock);
+    pthread_mutex_lock(&rebuild_ptr_mutex_lock);
+    pthread_cond_broadcast(&rebuild_cond_);
+    pthread_mutex_unlock(&rebuild_ptr_mutex_lock);
     if (rebuild_thread)
         pthread_join(rebuild_thread, NULL);
+    pthread_cond_destroy(&rebuild_cond_);
     pthread_mutex_destroy(&termination_flag_mutex_lock);
     pthread_mutex_destroy(&rebuild_logger_mutex_lock);
     pthread_mutex_destroy(&rebuild_ptr_mutex_lock);
@@ -235,6 +240,20 @@ void KD_TREE<PointType>::multi_thread_rebuild()
     while (!terminated)
     {
         pthread_mutex_lock(&rebuild_ptr_mutex_lock);
+        while (Rebuild_Ptr == nullptr)
+        {
+            pthread_mutex_lock(&termination_flag_mutex_lock);
+            terminated = termination_flag;
+            pthread_mutex_unlock(&termination_flag_mutex_lock);
+            if (terminated)
+                break;
+            pthread_cond_wait(&rebuild_cond_, &rebuild_ptr_mutex_lock);
+        }
+        if (terminated)
+        {
+            pthread_mutex_unlock(&rebuild_ptr_mutex_lock);
+            break;
+        }
         pthread_mutex_lock(&working_flag_mutex);
         if (Rebuild_Ptr != nullptr)
         {
@@ -359,7 +378,6 @@ void KD_TREE<PointType>::multi_thread_rebuild()
         pthread_mutex_lock(&termination_flag_mutex_lock);
         terminated = termination_flag;
         pthread_mutex_unlock(&termination_flag_mutex_lock);
-        usleep(100);
     }
     printf("Rebuild thread terminated normally\n");
 }
@@ -740,6 +758,7 @@ void KD_TREE<PointType>::Rebuild(KD_TREE_NODE **root)
             if (Rebuild_Ptr == nullptr || ((*root)->TreeSize > (*Rebuild_Ptr)->TreeSize))
             {
                 Rebuild_Ptr = root;
+                pthread_cond_signal(&rebuild_cond_);
             }
             pthread_mutex_unlock(&rebuild_ptr_mutex_lock);
         }
