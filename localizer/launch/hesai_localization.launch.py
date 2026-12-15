@@ -20,6 +20,12 @@ def generate_launch_description():
             FindPackageShare('localizer'), 'config', 'fastdds_shm_profile.xml',
         ]),
     )
+    cyclonedds_uri = EnvironmentVariable(
+        'CYCLONEDDS_URI',
+        default_value=['file://', PathJoinSubstitution([
+            FindPackageShare('localizer'), 'config', 'cyclonedds.xml',
+        ])],
+    )
     node_namespace = PythonExpression([
         "'", robot, "/localization' if '", use_namespace, "' == 'true' else 'fastlio2_localization'",
     ])
@@ -60,6 +66,7 @@ def generate_launch_description():
             output='screen',
             additional_env={
                 'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile,
+                'CYCLONEDDS_URI': cyclonedds_uri,
                 'OMP_WAIT_POLICY': 'PASSIVE',
                 'GOMP_SPINCOUNT': '0',
             },
@@ -73,7 +80,10 @@ def generate_launch_description():
             package='localizer', executable='hesai_localizer_node', namespace=node_namespace,
             on_exit=[EmitEvent(event=Shutdown(reason='FAST-LIO2 localizer exited'))],
             output='screen',
-            additional_env={'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile},
+            additional_env={
+                'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile,
+                'CYCLONEDDS_URI': cyclonedds_uri,
+            },
             parameters=[
                 PathJoinSubstitution([FindPackageShare('localizer'), 'config', 'hesai_localization.yaml']),
                 {

@@ -22,6 +22,12 @@ def generate_launch_description():
             FindPackageShare('localizer'), 'config', 'fastdds_shm_profile.xml',
         ]),
     )
+    cyclonedds_uri = EnvironmentVariable(
+        'CYCLONEDDS_URI',
+        default_value=['file://', PathJoinSubstitution([
+            FindPackageShare('localizer'), 'config', 'cyclonedds.xml',
+        ])],
+    )
 
     online_grid_actions = []
     try:
@@ -67,6 +73,7 @@ def generate_launch_description():
             output='screen',
             additional_env={
                 'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile,
+                'CYCLONEDDS_URI': cyclonedds_uri,
                 'OMP_WAIT_POLICY': 'PASSIVE',
                 'GOMP_SPINCOUNT': '0',
             },
@@ -78,7 +85,10 @@ def generate_launch_description():
         Node(
             package='pgo', executable='pgo_node', namespace='pgo',
             output='screen',
-            additional_env={'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile},
+            additional_env={
+                'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile,
+                'CYCLONEDDS_URI': cyclonedds_uri,
+            },
             parameters=[{
                 'config_path': ParameterValue(pgo_config, value_type=str),
                 'lio_config_path': ParameterValue(lio_config, value_type=str),
