@@ -79,8 +79,14 @@ public:
         const auto frequency = declare_parameter<double>("registration_hz", 1.0);
         scan_timeout_ = std::chrono::duration<double>(declare_parameter<double>("scan_timeout_s", 1.5));
         failure_limit_ = declare_parameter<int>("tracking_failure_limit", 3);
+        auto_relocalize_on_loss_ = declare_parameter<bool>("auto_relocalize_on_loss", true);
+        lio_jump_translation_m_ = declare_parameter<double>("lio_jump_translation_m", 1.5);
+        lio_jump_yaw_rad_ = declare_parameter<double>("lio_jump_yaw_rad", 0.7854);
         if (!std::isfinite(frequency) || frequency <= 0 || !std::isfinite(scan_timeout_.count()) ||
-            scan_timeout_.count() <= 0 || failure_limit_ < 1 || map_frame_.empty() ||
+            scan_timeout_.count() <= 0 || failure_limit_ < 1 ||
+            !std::isfinite(lio_jump_translation_m_) || lio_jump_translation_m_ <= 0 ||
+            !std::isfinite(lio_jump_yaw_rad_) || lio_jump_yaw_rad_ <= 0 ||
+            map_frame_.empty() ||
             base_frame_.empty() || lidar_frame_.empty() || map_frame_ == base_frame_ ||
             map_frame_ == odom_frame_ || base_frame_ == odom_frame_)
             throw std::invalid_argument("Invalid localization timing or TF parameters");
@@ -142,6 +148,7 @@ private:
         Eigen::Isometry3d local_from_body;
         Eigen::Isometry3d seed;
         bool is_initial;
+        bool is_recovery;
         std::uint64_t generation;
     };
 
@@ -160,9 +167,12 @@ private:
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             initial_base_pose_.reset();
+            auto_relocalize_pose_.reset();
+            last_valid_map_from_base_.reset();
             map_from_local_.reset();
             last_registration_ = Clock::time_point{};
             tracking_failures_ = 0;
+            auto_relocalize_attempts_ = 0;
             last_fitness_.reset();
             ++registration_generation_;
         }
@@ -178,6 +188,8 @@ private:
             return;
         configureSynchronizer();
         last_scan_stamp_.reset();
+        last_local_from_body_.reset();
+        last_scan_receipt_ = Clock::time_point{};
         resetRegistrationState();
         RCLCPP_INFO(get_logger(), "Simulation clock reset. Set a new initial pose.");
     }
@@ -217,8 +229,10 @@ private:
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             initial_base_pose_ = pose;
+            auto_relocalize_pose_.reset();
             map_from_local_.reset();
             tracking_failures_ = 0;
+            auto_relocalize_attempts_ = 0;
             last_registration_ = Clock::time_point{};
             last_fitness_.reset();
             ++registration_generation_;
@@ -282,27 +296,73 @@ private:
             }
             RCLCPP_WARN(get_logger(), "FAST-LIO2 time or frame changed; a new localization estimate is required");
         }
+        const auto received = Clock::now();
+        const bool scan_timed_out = (last_scan_receipt_ != Clock::time_point{}) &&
+                                    ((received - last_scan_receipt_) > scan_timeout_);
+        bool lio_jumped = false;
+        if (last_local_from_body_)
+        {
+            const Eigen::Isometry3d delta = last_local_from_body_->inverse() * (*local_from_body);
+            const double trans_jump = delta.translation().norm();
+            const double rot_jump = Eigen::AngleAxisd(delta.linear()).angle();
+            lio_jumped = (trans_jump > lio_jump_translation_m_) || (rot_jump > lio_jump_yaw_rad_);
+        }
         last_scan_stamp_ = stamp;
         local_frame_ = odom.header.frame_id;
-        const auto received = Clock::now();
         last_scan_receipt_ = received;
+        last_local_from_body_ = *local_from_body;
 
         std::optional<Eigen::Isometry3d> initial_base_pose;
+        std::optional<Eigen::Isometry3d> auto_relocalize_pose;
         std::optional<Eigen::Isometry3d> map_from_local;
         Clock::time_point last_registration{};
+        int auto_relocalize_attempts = 0;
+        int current_tracking_failures = 0;
         std::uint64_t generation = 0;
+        bool triggered_recovery = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
+            if (auto_relocalize_on_loss_ && map_from_local_ && (scan_timed_out || lio_jumped))
+            {
+                if (last_valid_map_from_base_)
+                {
+                    auto_relocalize_pose_ = last_valid_map_from_base_;
+                    auto_relocalize_attempts_ = 0;
+                }
+                map_from_local_.reset();
+                tracking_failures_ = 0;
+                last_registration_ = Clock::time_point{};
+                last_fitness_.reset();
+                ++registration_generation_;
+                triggered_recovery = true;
+            }
             initial_base_pose = initial_base_pose_;
+            auto_relocalize_pose = auto_relocalize_pose_;
             map_from_local = map_from_local_;
             last_registration = last_registration_;
+            auto_relocalize_attempts = auto_relocalize_attempts_;
+            current_tracking_failures = tracking_failures_;
             generation = registration_generation_;
         }
-        if ((!initial_base_pose && !map_from_local) || !updateBaseExtrinsics())
+        if (triggered_recovery)
+        {
+            {
+                std::lock_guard<std::mutex> lock(worker_mutex_);
+                pending_job_.reset();
+            }
+            RCLCPP_WARN(
+                get_logger(),
+                "Detected scan interruption or LIO reset (timeout=%d, jump=%d); auto-relocalizing from last known pose",
+                scan_timed_out ? 1 : 0, lio_jumped ? 1 : 0);
+        }
+        if ((!initial_base_pose && !auto_relocalize_pose && !map_from_local) || !updateBaseExtrinsics())
             return;
 
+        const auto effective_period = (auto_relocalize_pose && auto_relocalize_attempts >= 5)
+                                          ? std::max(registration_period_, std::chrono::duration<double>(2.0))
+                                          : registration_period_;
         CloudType::Ptr cloud;
-        if (received - last_registration >= registration_period_)
+        if (received - last_registration >= effective_period)
         {
             bool can_enqueue = false;
             {
@@ -313,15 +373,18 @@ private:
             {
                 cloud = std::make_shared<CloudType>();
                 pcl::fromROSMsg(scan, *cloud);
-                const Eigen::Isometry3d seed = initial_base_pose ? *initial_base_pose * *base_from_body_ :
-                                                                  *map_from_local * *local_from_body;
                 const bool is_initial = initial_base_pose.has_value();
+                const bool is_recovery = !is_initial && auto_relocalize_pose.has_value();
+                const Eigen::Isometry3d seed = is_initial
+                                                   ? (*initial_base_pose * *base_from_body_)
+                                                   : (is_recovery ? (*auto_relocalize_pose * *base_from_body_)
+                                                                  : (*map_from_local * *local_from_body));
                 bool enqueued = false;
                 {
                     std::lock_guard<std::mutex> lock(worker_mutex_);
                     if (!registration_busy_ && !pending_job_.has_value())
                     {
-                        pending_job_ = RegistrationJob{cloud, *local_from_body, seed, is_initial, generation};
+                        pending_job_ = RegistrationJob{cloud, *local_from_body, seed, is_initial, is_recovery, generation};
                         registration_busy_ = true;
                         enqueued = true;
                     }
@@ -338,8 +401,15 @@ private:
         if (!map_from_local)
             return;
         const Eigen::Isometry3d map_from_body = *map_from_local * *local_from_body;
-        if (!publishPose(scan.header.stamp, map_from_body * base_from_body_->inverse()))
+        const Eigen::Isometry3d map_from_base = map_from_body * base_from_body_->inverse();
+        if (!publishPose(scan.header.stamp, map_from_base))
             return;
+        if (current_tracking_failures == 0)
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (generation == registration_generation_ && map_from_local_)
+                last_valid_map_from_base_ = map_from_base;
+        }
         if (current_scan_pub_->get_subscription_count() > 0)
         {
             if (!cloud)
@@ -368,7 +438,26 @@ private:
             M4F estimate = job->seed.matrix().cast<float>();
             double fitness = 0.0;
             localizer_->setInput(job->cloud);
-            const bool aligned = localizer_->align(estimate, &fitness);
+            bool aligned = localizer_->align(estimate, &fitness);
+            if (!aligned && job->is_recovery)
+            {
+                static constexpr double kYawOffsets[] = {0.35, -0.35, 0.7854, -0.7854};
+                for (const double dyaw : kYawOffsets)
+                {
+                    Eigen::Isometry3d candidate = job->seed;
+                    candidate.linear() = Eigen::AngleAxisd(dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+                                         candidate.linear();
+                    M4F try_est = candidate.matrix().cast<float>();
+                    double try_fit = 0.0;
+                    if (localizer_->align(try_est, &try_fit))
+                    {
+                        estimate = try_est;
+                        fitness = try_fit;
+                        aligned = true;
+                        break;
+                    }
+                }
+            }
             const auto finished = Clock::now();
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
@@ -377,20 +466,41 @@ private:
                     last_registration_ = finished;
                     if (!aligned)
                     {
-                        if (map_from_local_ && ++tracking_failures_ >= failure_limit_)
+                        if (job->is_recovery)
+                        {
+                            ++auto_relocalize_attempts_;
+                            RCLCPP_WARN_THROTTLE(
+                                get_logger(), *get_clock(), 5000,
+                                "Auto-relocalization attempt %d failed; will keep retrying from last known pose",
+                                auto_relocalize_attempts_);
+                        }
+                        else if (map_from_local_ && ++tracking_failures_ >= failure_limit_)
                         {
                             map_from_local_.reset();
                             last_fitness_.reset();
-                            RCLCPP_WARN(get_logger(), "Map tracking lost; set a new initial pose");
+                            if (auto_relocalize_on_loss_ && last_valid_map_from_base_)
+                            {
+                                auto_relocalize_pose_ = last_valid_map_from_base_;
+                                auto_relocalize_attempts_ = 0;
+                                RCLCPP_WARN(get_logger(), "Map tracking lost; auto-relocalizing from last known pose");
+                            }
+                            else
+                            {
+                                RCLCPP_WARN(get_logger(), "Map tracking lost; set a new initial pose");
+                            }
                         }
                     }
                     else
                     {
                         if (job->is_initial)
                             RCLCPP_INFO(get_logger(), "Initial pose registered against the map (fitness %.5f m^2)", fitness);
+                        else if (job->is_recovery)
+                            RCLCPP_INFO(get_logger(), "Auto-relocalized against the map (fitness %.5f m^2)", fitness);
                         const Eigen::Isometry3d map_from_body(estimate.cast<double>());
                         map_from_local_ = map_from_body * job->local_from_body.inverse();
                         initial_base_pose_.reset();
+                        auto_relocalize_pose_.reset();
+                        auto_relocalize_attempts_ = 0;
                         last_fitness_ = fitness;
                         tracking_failures_ = 0;
                     }
@@ -449,12 +559,14 @@ private:
     void publishStatus()
     {
         bool has_initial = false;
+        bool has_auto_relocalize = false;
         bool has_map_from_local = false;
         int tracking_failures = 0;
         std::optional<double> last_fitness;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             has_initial = initial_base_pose_.has_value();
+            has_auto_relocalize = auto_relocalize_pose_.has_value();
             has_map_from_local = map_from_local_.has_value();
             tracking_failures = tracking_failures_;
             last_fitness = last_fitness_;
@@ -481,6 +593,8 @@ private:
             status.message = "Waiting for base-to-lidar TF";
         else if (has_initial)
             status.message = "Registering the manual initial pose";
+        else if (has_auto_relocalize)
+            status.message = "Auto-relocalizing from last known pose";
         else if (!has_map_from_local)
             status.message = "Set an initial pose in the map";
         else if (tracking_failures > 0)
@@ -506,12 +620,17 @@ private:
     std::string map_frame_, base_frame_, lidar_frame_, odom_frame_, local_frame_;
     Eigen::Isometry3d body_from_lidar_;
     std::mutex state_mutex_;
-    std::optional<Eigen::Isometry3d> base_from_body_, initial_base_pose_, map_from_local_;
+    std::optional<Eigen::Isometry3d> base_from_body_, initial_base_pose_, auto_relocalize_pose_,
+        last_valid_map_from_base_, map_from_local_, last_local_from_body_;
     std::optional<rclcpp::Time> last_scan_stamp_;
     std::optional<double> last_fitness_;
     Clock::time_point last_registration_{}, last_scan_receipt_{};
     std::chrono::duration<double> registration_period_, scan_timeout_;
+    bool auto_relocalize_on_loss_ = true;
+    double lio_jump_translation_m_ = 1.5;
+    double lio_jump_yaw_rad_ = 0.7854;
     int failure_limit_, tracking_failures_ = 0;
+    int auto_relocalize_attempts_ = 0;
     std::uint64_t registration_generation_ = 0;
     std::mutex worker_mutex_;
     std::condition_variable worker_cv_;

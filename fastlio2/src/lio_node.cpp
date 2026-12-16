@@ -55,6 +55,9 @@ public:
         RCLCPP_INFO(this->get_logger(), "LIO Node Started");
         loadParameters();
         m_publish_tf = declare_parameter<bool>("publish_tf", true);
+        m_lidar_gap_reset_sec = declare_parameter<double>("lidar_gap_reset_sec", 1.0);
+        if (!std::isfinite(m_lidar_gap_reset_sec))
+            m_lidar_gap_reset_sec = 1.0;
 
         m_imu_sub = this->create_subscription<sensor_msgs::msg::Imu>(m_node_config.imu_topic, rclcpp::SensorDataQoS().keep_last(200), std::bind(&LIONode::imuCB, this, std::placeholders::_1));
         m_hesai_sub = this->create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -161,6 +164,9 @@ public:
                 out_of_order = true;
                 std::deque<IMUData>().swap(m_state_data.imu_buffer);
             }
+            constexpr std::size_t kMaxImuBufferSize = 2000;
+            while (m_state_data.imu_buffer.size() >= kMaxImuBufferSize)
+                m_state_data.imu_buffer.pop_front();
             m_state_data.imu_buffer.emplace_back(acc, gyro, timestamp);
             m_state_data.last_imu_time = timestamp;
             ready = hasReadyScanLocked();
@@ -331,6 +337,7 @@ public:
                     m_package = {};
                     m_projection_cells.clear();
                     m_state_data.path.poses.clear();
+                    m_last_processed_lidar_time = -1.0;
                     initBuilder();
                     m_applied_reset_epoch = target_epoch;
                     RCLCPP_INFO(get_logger(), "Simulation clock reset. Starting a new lidar odometry session.");
@@ -356,6 +363,20 @@ public:
                 m_package.cloud = scan.cloud;
                 m_package.cloud_start_time = scan.start_time;
                 m_package.cloud_end_time = scan.end_time;
+                const double lidar_gap = (m_last_processed_lidar_time > 0.0)
+                                             ? (scan.start_time - m_last_processed_lidar_time)
+                                             : 0.0;
+                const bool gap_reset = (m_lidar_gap_reset_sec > 0.0) &&
+                                       (lidar_gap > m_lidar_gap_reset_sec);
+                if (gap_reset)
+                {
+                    const double imu_keep_from = scan.start_time - 0.5;
+                    while (!m_state_data.imu_buffer.empty() &&
+                           m_state_data.imu_buffer.front().time < imu_keep_from)
+                    {
+                        m_state_data.imu_buffer.pop_front();
+                    }
+                }
                 m_package.imus.clear();
                 while (!m_state_data.imu_buffer.empty() && m_state_data.imu_buffer.front().time < m_package.cloud_end_time)
                 {
@@ -365,11 +386,39 @@ public:
                 m_projection_cells = std::move(m_state_data.lidar_buffer.front().projection_cells);
                 m_state_data.lidar_buffer.pop_front();
                 work_epoch = m_applied_reset_epoch;
+                lock.unlock();
+
+                if (gap_reset)
+                {
+                    m_state_data.path.poses.clear();
+                    initBuilder();
+                    RCLCPP_WARN(
+                        this->get_logger(),
+                        "LiDAR stream resumed after %.2f s gap (> %.2f s); reset FAST-LIO2 builder to prevent IMU divergence",
+                        lidar_gap, m_lidar_gap_reset_sec);
+                }
+                m_last_processed_lidar_time = m_package.cloud_end_time;
             }
 
             auto t1 = std::chrono::high_resolution_clock::now();
             m_builder->process(m_package);
             auto t2 = std::chrono::high_resolution_clock::now();
+
+            if (m_builder->status() == BuilderStatus::MAPPING)
+            {
+                const auto &state = m_kf->x();
+                if (!state.t_wi.allFinite() || !state.v.allFinite() ||
+                    !state.r_wi.allFinite() || state.v.norm() > 15.0)
+                {
+                    RCLCPP_WARN(
+                        this->get_logger(),
+                        "FAST-LIO2 state diverged (|v|=%.2f m/s); resetting builder",
+                        state.v.allFinite() ? state.v.norm() : -1.0);
+                    m_state_data.path.poses.clear();
+                    initBuilder();
+                    continue;
+                }
+            }
 
             if (m_node_config.print_time_cost)
             {
@@ -430,6 +479,8 @@ private:
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr m_odom_pub;
 
     bool m_publish_tf = true;
+    double m_lidar_gap_reset_sec = 1.0;
+    double m_last_processed_lidar_time = -1.0;
     rclcpp::JumpHandler::SharedPtr m_clock_jump;
     StateData m_state_data;
     SyncPackage m_package;
