@@ -13,9 +13,14 @@ from launch_ros.substitutions import FindPackageShare
 
 def generate_launch_description():
     robot = LaunchConfiguration('robot')
+    enable_fault_injector = LaunchConfiguration('enable_fault_injector')
     lio_config = LaunchConfiguration('lio_config')
     pgo_config = LaunchConfiguration('pgo_config')
     use_sim_time = ParameterValue(LaunchConfiguration('use_sim'), value_type=bool)
+    lidar_input_topic = PythonExpression([
+        "'/", robot, "/lidar/points_injected' if '", enable_fault_injector,
+        "' == 'true' else '/", robot, "/lidar/points'",
+    ])
     fastdds_profile = EnvironmentVariable(
         'FASTRTPS_DEFAULT_PROFILES_FILE',
         default_value=PathJoinSubstitution([
@@ -68,6 +73,12 @@ def generate_launch_description():
             choices=['true', 'false'],
             description='Run real-time online multilayer Grid mapping alongside FAST-LIO2 + PGO.',
         ),
+        DeclareLaunchArgument(
+            'enable_fault_injector',
+            default_value='false',
+            choices=['false', 'true'],
+            description='Route LiDAR input via /{robot}/lidar/points_injected for fault_injector.',
+        ),
         Node(
             package='fastlio2', executable='lio_node', namespace='fastlio2',
             output='screen',
@@ -81,6 +92,9 @@ def generate_launch_description():
                 'config_path': ParameterValue(lio_config, value_type=str),
                 'use_sim_time': use_sim_time,
             }],
+            remappings=[
+                (['/', robot, '/lidar/points'], lidar_input_topic),
+            ],
         ),
         Node(
             package='pgo', executable='pgo_node', namespace='pgo',

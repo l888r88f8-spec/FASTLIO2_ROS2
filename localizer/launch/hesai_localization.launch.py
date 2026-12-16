@@ -12,6 +12,7 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     robot = LaunchConfiguration('robot')
     use_namespace = LaunchConfiguration('use_namespace')
+    enable_fault_injector = LaunchConfiguration('enable_fault_injector')
     lio_config = ParameterValue(LaunchConfiguration('lio_config'), value_type=str)
     use_sim_time = ParameterValue(LaunchConfiguration('use_sim'), value_type=bool)
     fastdds_profile = EnvironmentVariable(
@@ -36,7 +37,12 @@ def generate_launch_description():
         "'current_lidar' if '", use_namespace, "' == 'true' else '/localization/current_lidar'",
     ])
     odometry_topic = PythonExpression([
-        "'odometry' if '", use_namespace, "' == 'true' else '/localization/odometry'",
+        "('odometry_raw' if '", enable_fault_injector, "' == 'true' else 'odometry') if '",
+        use_namespace, "' == 'true' else '/localization/odometry'",
+    ])
+    lidar_input_topic = PythonExpression([
+        "'/", robot, "/lidar/points_injected' if '", enable_fault_injector,
+        "' == 'true' else '/", robot, "/lidar/points'",
     ])
     initial_pose_topic = PythonExpression([
         "'/", robot, "/initialpose' if '", use_namespace, "' == 'true' else '/initialpose'",
@@ -49,6 +55,12 @@ def generate_launch_description():
             default_value='false',
             choices=['false', 'true'],
             description='Isolate localization nodes and topics under /{robot}/localization',
+        ),
+        DeclareLaunchArgument(
+            'enable_fault_injector',
+            default_value='false',
+            choices=['false', 'true'],
+            description='Route LiDAR input via /{robot}/lidar/points_injected and odometry via odometry_raw.',
         ),
         DeclareLaunchArgument('lio_config', default_value=PathJoinSubstitution([
             FindPackageShare('fastlio2'), 'config', PythonExpression([
@@ -75,6 +87,9 @@ def generate_launch_description():
                 'use_sim_time': use_sim_time,
                 'publish_tf': False,
             }],
+            remappings=[
+                (['/', robot, '/lidar/points'], lidar_input_topic),
+            ],
         ),
         Node(
             package='localizer', executable='hesai_localizer_node', namespace=node_namespace,
