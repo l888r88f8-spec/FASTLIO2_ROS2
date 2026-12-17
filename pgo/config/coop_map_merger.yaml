@@ -34,3 +34,13 @@ coop_map_merger:
     ground_voxel_size: 0.10
     obstacle_ground_clearance_m: 0.16
     rebuild_period_sec: 1.0
+
+    # Dynamic peer-robot body masking (removes ghost peer chassis from cross-robot scans while keeping ground intact)
+    peer_body_mask_enabled: true
+    peer_body_mask_radius_m: 0.78
+    peer_body_mask_z_min_m: 0.06
+    peer_body_mask_z_max_m: 1.20
+    peer_body_mask_time_pad_sec: 0.8
+    base_contact_heights:
+      diff_drive: 0.1525
+      ackermann: 0.296

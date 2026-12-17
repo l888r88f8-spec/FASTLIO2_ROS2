@@ -50,7 +50,7 @@ ament_target_dependencies(pgo_node rclcpp std_msgs sensor_msgs nav_msgs message_
 target_link_libraries(pgo_node ${PCL_LIBRARIES} ${OpenCV_LIBS} gtsam yaml-cpp)
 
 add_executable(coop_map_merger_node src/coop_map_merger_node.cpp src/map_export.cpp)
-ament_target_dependencies(coop_map_merger_node rclcpp std_msgs sensor_msgs pcl_conversions tf2_ros tf2_eigen geometry_msgs visualization_msgs interface GTSAM)
+ament_target_dependencies(coop_map_merger_node rclcpp std_msgs nav_msgs sensor_msgs pcl_conversions tf2_ros tf2_eigen geometry_msgs visualization_msgs interface GTSAM)
 target_link_libraries(coop_map_merger_node ${PCL_LIBRARIES} gtsam)
 
 

@@ -1,5 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
@@ -176,12 +177,28 @@ struct StoredSubmap
     unsigned char symbol_char = 'r';
     std::uint32_t submap_id = 0;
     builtin_interfaces::msg::Time stamp;
+    double start_stamp_sec = 0.0;
+    double end_stamp_sec = 0.0;
     Eigen::Isometry3d local_pose = Eigen::Isometry3d::Identity();   // T_{map_local <- submap}
     Eigen::Isometry3d global_pose = Eigen::Isometry3d::Identity();  // T_{map <- submap} (GTSAM optimized)
     Eigen::Vector3f bbox_min_local = Eigen::Vector3f::Zero();
     Eigen::Vector3f bbox_max_local = Eigen::Vector3f::Zero();
     CloudType::Ptr cloud;
     CloudType::Ptr ground_cloud;
+};
+
+struct LocalOdomSample
+{
+    double stamp_sec = 0.0;
+    Eigen::Vector3d pos_local = Eigen::Vector3d::Zero();
+};
+
+struct PeerMaskCylinder
+{
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float z_min = 0.0f;
+    float z_max = 0.0f;
 };
 
 struct LoopEdgeRecord
@@ -220,8 +237,13 @@ public:
             std::max<std::int64_t>(1, declare_parameter<std::int64_t>("inter_loop_submap_gap", 2)));
         m_rebuild_period_sec = std::max(0.2, declare_parameter<double>("rebuild_period_sec", 1.0));
         m_soft_prior_xy = declare_parameter<double>("non_anchor_prior_sigma_xy_m", 0.35);
-        m_soft_prior_z = declare_parameter<double>("non_anchor_prior_sigma_z_m", 0.15);
+        m_soft_prior_z = declare_parameter<double>("non_anchor_prior_sigma_z_m", 0.35);
         m_soft_prior_rot = declare_parameter<double>("non_anchor_prior_sigma_rot_rad", 0.08);
+        m_peer_mask_enabled = declare_parameter<bool>("peer_body_mask_enabled", true);
+        m_peer_mask_radius = static_cast<float>(std::max(0.2, declare_parameter<double>("peer_body_mask_radius_m", 0.78)));
+        m_peer_mask_z_min = static_cast<float>(declare_parameter<double>("peer_body_mask_z_min_m", 0.06));
+        m_peer_mask_z_max = static_cast<float>(declare_parameter<double>("peer_body_mask_z_max_m", 1.20));
+        m_peer_mask_time_pad = std::max(0.1, declare_parameter<double>("peer_body_mask_time_pad_sec", 0.8));
 
         // Assign unique GTSAM symbol prefixes and load initial poses in map frame
         std::set<unsigned char> used_chars;
@@ -238,8 +260,10 @@ public:
 
             std::vector<double> def_pose = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
             if (r == "ackermann" && m_anchor_robot == "diff_drive")
-                def_pose = {-2.30, 2.80, 0.0, 0.0, 0.0, 0.0};
+                def_pose = {-2.30, 2.80, 0.31, 0.0, 0.0, 0.0};
             const auto init_vec = declare_parameter<std::vector<double>>("initial_poses." + r, def_pose);
+            const double def_contact_h = (r == "ackermann") ? 0.296 : 0.1525;
+            m_base_contact_height[r] = declare_parameter<double>("base_contact_heights." + r, def_contact_h);
             const Eigen::Isometry3d T_init = xyzrpyToIsometry(init_vec);
             m_initial_poses[r] = T_init;
             m_map_from_local_tf[r] = T_init;
@@ -281,6 +305,29 @@ public:
                     m_queue_cv.notify_one();
                 }));
             RCLCPP_INFO(get_logger(), "Subscribed to %s", topic.c_str());
+
+            const std::string odom_topic = "/" + r + "/pgo/base_odom";
+            m_odom_subs.push_back(create_subscription<nav_msgs::msg::Odometry>(
+                odom_topic, rclcpp::QoS(20).reliable(),
+                [this, r](const nav_msgs::msg::Odometry::ConstSharedPtr msg) {
+                    const double t = rclcpp::Time(msg->header.stamp).seconds();
+                    const Eigen::Vector3d p(
+                        msg->pose.pose.position.x,
+                        msg->pose.pose.position.y,
+                        msg->pose.pose.position.z);
+                    if (!p.allFinite())
+                        return;
+                    std::lock_guard<std::mutex> lock(m_odom_mutex);
+                    auto &hist = m_odom_history[r];
+                    if (hist.empty() ||
+                        (p - hist.back().pos_local).norm() >= 0.15 ||
+                        std::fabs(t - hist.back().stamp_sec) >= 0.30)
+                    {
+                        hist.push_back(LocalOdomSample{t, p});
+                        if (hist.size() > 4000)
+                            hist.pop_front();
+                    }
+                }));
         }
 
         m_tf_timer = create_wall_timer(100ms, std::bind(&CoopMapMergerNode::publishMapToLocalTFs, this));
@@ -384,6 +431,10 @@ private:
         sm.symbol_char = sym_ch;
         sm.submap_id = msg.submap_id;
         sm.stamp = msg.header.stamp;
+        sm.end_stamp_sec = rclcpp::Time(msg.header.stamp).seconds();
+        sm.start_stamp_sec = r_submaps.empty()
+                                 ? (sm.end_stamp_sec - 4.0)
+                                 : std::prev(r_submaps.end())->second.end_stamp_sec;
         sm.local_pose = poseMsgToIsometry(msg.local_pose);
         sm.bbox_min_local = Eigen::Vector3f(msg.bbox_min_local[0], msg.bbox_min_local[1], msg.bbox_min_local[2]);
         sm.bbox_max_local = Eigen::Vector3f(msg.bbox_max_local[0], msg.bbox_max_local[1], msg.bbox_max_local[2]);
@@ -671,10 +722,100 @@ private:
         std::string status_json;
         const auto stamp = now();
 
+        std::unordered_map<std::string, Eigen::Isometry3d> latest_tfs;
+        {
+            std::lock_guard<std::mutex> tf_lock(m_tf_mutex);
+            latest_tfs = m_map_from_local_tf;
+        }
+        std::unordered_map<std::string, std::deque<LocalOdomSample>> odom_snapshot;
+        if (m_peer_mask_enabled)
+        {
+            std::lock_guard<std::mutex> odom_lock(m_odom_mutex);
+            odom_snapshot = m_odom_history;
+        }
+
+        auto collectPeerMasks = [&](const std::string &src_robot,
+                                    double t_start,
+                                    double t_end,
+                                    std::uint32_t submap_id) -> std::vector<PeerMaskCylinder> {
+            std::vector<PeerMaskCylinder> masks;
+            if (!m_peer_mask_enabled)
+                return masks;
+            const double win_lo = t_start - m_peer_mask_time_pad;
+            const double win_hi = t_end + m_peer_mask_time_pad;
+            for (const auto &peer : m_robots)
+            {
+                if (peer == src_robot)
+                    continue;
+                auto tf_it = latest_tfs.find(peer);
+                if (tf_it == latest_tfs.end())
+                    continue;
+                const Eigen::Isometry3d &T_map_local = tf_it->second;
+                const float contact_h = static_cast<float>(
+                    m_base_contact_height.count(peer) ? m_base_contact_height.at(peer) : 0.20);
+                auto addPose = [&](const Eigen::Vector3d &p_local) {
+                    const Eigen::Vector3d p_map = T_map_local * p_local;
+                    const float ground_z = static_cast<float>(p_map.z()) - contact_h;
+                    for (const auto &existing : masks)
+                    {
+                        const float dx = static_cast<float>(p_map.x()) - existing.cx;
+                        const float dy = static_cast<float>(p_map.y()) - existing.cy;
+                        if (dx * dx + dy * dy < 0.20f * 0.20f)
+                            return;
+                    }
+                    masks.push_back(PeerMaskCylinder{
+                        static_cast<float>(p_map.x()),
+                        static_cast<float>(p_map.y()),
+                        ground_z + m_peer_mask_z_min,
+                        ground_z + m_peer_mask_z_max});
+                };
+
+                bool added_any = false;
+                auto odom_it = odom_snapshot.find(peer);
+                if (odom_it != odom_snapshot.end() && !odom_it->second.empty())
+                {
+                    const auto &hist = odom_it->second;
+                    const LocalOdomSample *nearest = nullptr;
+                    double nearest_dt = std::numeric_limits<double>::max();
+                    for (const auto &s : hist)
+                    {
+                        if (s.stamp_sec >= win_lo && s.stamp_sec <= win_hi)
+                        {
+                            addPose(s.pos_local);
+                            added_any = true;
+                        }
+                        const double dt = std::fabs(s.stamp_sec - t_end);
+                        if (dt < nearest_dt)
+                        {
+                            nearest_dt = dt;
+                            nearest = &s;
+                        }
+                    }
+                    if (!added_any && nearest && nearest_dt <= 10.0)
+                    {
+                        addPose(nearest->pos_local);
+                        added_any = true;
+                    }
+                }
+                // Fallback at startup (submap #0): peer is still at its spawn origin in map_local
+                if (!added_any && submap_id == 0)
+                {
+                    // Initial base_link z in map_local is approximately -(imu_height - base_contact_height)
+                    const double init_z_local = (peer == "ackermann") ? -0.284 : -0.1175;
+                    addPose(Eigen::Vector3d(0.0, 0.0, init_z_local));
+                }
+            }
+            return masks;
+        };
+
+        const float mask_r2 = m_peer_mask_radius * m_peer_mask_radius;
+        std::size_t masked_peer_pts = 0;
+
         {
             std::lock_guard<std::mutex> lock(m_graph_mutex);
             // Submap-level rigid-body reconstruction: freshly project every immutable submap
-            // by its latest optimized global pose (zero incremental voxel retraction ghosting).
+            // by its latest optimized global pose (zero incremental voxel retraction ghosting),
+            // masking out dynamic peer-robot bodies from other robots' scans.
             for (const auto &[robot, rmap] : m_submaps)
             {
                 for (const auto &[sid, sm] : rmap)
@@ -684,7 +825,38 @@ private:
                     {
                         CloudType tf_c;
                         pcl::transformPointCloud(*sm.cloud, tf_c, M);
-                        merged_global += tf_c;
+                        const auto masks = collectPeerMasks(robot, sm.start_stamp_sec, sm.end_stamp_sec, sid);
+                        if (masks.empty())
+                        {
+                            merged_global += tf_c;
+                        }
+                        else
+                        {
+                            merged_global.points.reserve(merged_global.points.size() + tf_c.points.size());
+                            for (const auto &pt : tf_c.points)
+                            {
+                                bool masked = false;
+                                for (const auto &cyl : masks)
+                                {
+                                    if (pt.z >= cyl.z_min && pt.z <= cyl.z_max)
+                                    {
+                                        const float dx = pt.x - cyl.cx;
+                                        const float dy = pt.y - cyl.cy;
+                                        if (dx * dx + dy * dy <= mask_r2)
+                                        {
+                                            masked = true;
+                                            ++masked_peer_pts;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!masked)
+                                    merged_global.points.push_back(pt);
+                            }
+                            merged_global.width = static_cast<std::uint32_t>(merged_global.points.size());
+                            merged_global.height = 1;
+                            merged_global.is_dense = true;
+                        }
                     }
                     if (sm.ground_cloud && !sm.ground_cloud->empty())
                     {
@@ -697,6 +869,10 @@ private:
 
             loop_markers = buildLoopMarkersLocked(stamp);
             status_json = buildStatusJsonLocked();
+        }
+        if (masked_peer_pts > 0)
+        {
+            RCLCPP_DEBUG(get_logger(), "Peer body mask filtered %zu dynamic peer points during rebuild", masked_peer_pts);
         }
 
         voxelDownsample(merged_global, m_map_voxel_size);
@@ -966,8 +1142,18 @@ private:
     std::uint32_t m_inter_loop_submap_gap = 2;
     double m_rebuild_period_sec = 1.0;
     double m_soft_prior_xy = 0.35;
-    double m_soft_prior_z = 0.15;
+    double m_soft_prior_z = 0.35;
     double m_soft_prior_rot = 0.08;
+    bool m_peer_mask_enabled = true;
+    float m_peer_mask_radius = 0.78f;
+    float m_peer_mask_z_min = 0.06f;
+    float m_peer_mask_z_max = 1.20f;
+    double m_peer_mask_time_pad = 0.8;
+    std::unordered_map<std::string, double> m_base_contact_height;
+
+    // Peer base_odom trajectory history (guarded by m_odom_mutex)
+    std::mutex m_odom_mutex;
+    std::unordered_map<std::string, std::deque<LocalOdomSample>> m_odom_history;
 
     // Graph state (guarded by m_graph_mutex)
     std::mutex m_graph_mutex;
@@ -1005,6 +1191,7 @@ private:
     std::shared_ptr<tf2_ros::TransformBroadcaster> m_tf_broadcaster;
     rclcpp::TimerBase::SharedPtr m_tf_timer;
     std::vector<rclcpp::Subscription<interface::msg::LocalSubmap>::SharedPtr> m_submap_subs;
+    std::vector<rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr> m_odom_subs;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_global_cloud_pub;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_ground_cloud_pub;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_obstacle_cloud_pub;
