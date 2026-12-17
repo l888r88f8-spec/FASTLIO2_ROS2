@@ -201,6 +201,12 @@ struct PeerMaskCylinder
     float z_max = 0.0f;
 };
 
+struct SubmapFillAnchor
+{
+    std::string robot_id;
+    Eigen::Isometry3d global_pose = Eigen::Isometry3d::Identity();
+};
+
 struct LoopEdgeRecord
 {
     std::string robot_a;
@@ -245,6 +251,15 @@ public:
         m_peer_mask_z_max = static_cast<float>(declare_parameter<double>("peer_body_mask_z_max_m", 1.20));
         m_peer_mask_time_pad = std::max(0.1, declare_parameter<double>("peer_body_mask_time_pad_sec", 0.8));
 
+        m_blind_spot_fill_enabled = declare_parameter<bool>("blind_spot_fill_enabled", true);
+        m_blind_spot_fill_step = static_cast<float>(std::max(0.10, declare_parameter<double>("blind_spot_fill_step_m", 0.18)));
+        m_blind_spot_chassis_radius = static_cast<float>(std::max(0.20, declare_parameter<double>("blind_spot_chassis_radius_m", 0.45)));
+        m_blind_spot_obstacle_margin = static_cast<float>(std::max(0.10, declare_parameter<double>("blind_spot_obstacle_margin_m", 0.45)));
+        m_blind_spot_obs_min_h = static_cast<float>(std::max(0.05, declare_parameter<double>("blind_spot_obstacle_min_height_m", 0.12)));
+        m_blind_spot_obs_max_h = static_cast<float>(std::max(0.30, declare_parameter<double>("blind_spot_obstacle_max_height_m", 1.20)));
+        m_blind_spot_drop_depth = static_cast<float>(std::max(0.10, declare_parameter<double>("blind_spot_drop_depth_m", 0.22)));
+        m_blind_spot_existing_ground_skip = static_cast<float>(std::max(0.0, declare_parameter<double>("blind_spot_existing_ground_skip_m", 0.22)));
+
         // Assign unique GTSAM symbol prefixes and load initial poses in map frame
         std::set<unsigned char> used_chars;
         for (std::size_t i = 0; i < m_robots.size(); ++i)
@@ -264,6 +279,10 @@ public:
             const auto init_vec = declare_parameter<std::vector<double>>("initial_poses." + r, def_pose);
             const double def_contact_h = (r == "ackermann") ? 0.296 : 0.1525;
             m_base_contact_height[r] = declare_parameter<double>("base_contact_heights." + r, def_contact_h);
+            const double def_imu_contact_h = (r == "ackermann") ? 0.580 : 0.270;
+            m_imu_contact_height[r] = declare_parameter<double>("imu_contact_heights." + r, def_imu_contact_h);
+            const double def_fill_r = (r == "ackermann") ? 2.65 : 1.95;
+            m_blind_spot_fill_radius[r] = std::max(0.0, declare_parameter<double>("blind_spot_fill_radii." + r, def_fill_r));
             const Eigen::Isometry3d T_init = xyzrpyToIsometry(init_vec);
             m_initial_poses[r] = T_init;
             m_map_from_local_tf[r] = T_init;
@@ -810,6 +829,7 @@ private:
 
         const float mask_r2 = m_peer_mask_radius * m_peer_mask_radius;
         std::size_t masked_peer_pts = 0;
+        std::vector<SubmapFillAnchor> fill_anchors;
 
         {
             std::lock_guard<std::mutex> lock(m_graph_mutex);
@@ -820,6 +840,8 @@ private:
             {
                 for (const auto &[sid, sm] : rmap)
                 {
+                    if (m_blind_spot_fill_enabled)
+                        fill_anchors.push_back(SubmapFillAnchor{robot, sm.global_pose});
                     const Eigen::Matrix4f M = sm.global_pose.matrix().cast<float>();
                     if (sm.cloud && !sm.cloud->empty())
                     {
@@ -877,6 +899,17 @@ private:
 
         voxelDownsample(merged_global, m_map_voxel_size);
         voxelDownsample(merged_ground, m_ground_voxel_size);
+
+        if (m_blind_spot_fill_enabled && !fill_anchors.empty() && !merged_ground.empty())
+        {
+            const std::size_t filled_pts = appendBlindSpotFillGround(fill_anchors, merged_global, merged_ground);
+            if (filled_pts > 0)
+            {
+                voxelDownsample(merged_ground, m_ground_voxel_size);
+                RCLCPP_DEBUG(get_logger(), "Blind-spot fill added %zu synthetic ground points across %zu submap anchors",
+                             filled_pts, fill_anchors.size());
+            }
+        }
 
         // Derive non-ground obstacle cloud from rigid global & ground clouds
         CloudType merged_obstacles;
@@ -938,6 +971,191 @@ private:
         std_msgs::msg::String st;
         st.data = status_json;
         m_status_pub->publish(st);
+    }
+
+    std::size_t appendBlindSpotFillGround(
+        const std::vector<SubmapFillAnchor> &anchors,
+        const CloudType &merged_global,
+        CloudType &merged_ground) const
+    {
+        constexpr int kNumSectors = 180;
+        constexpr float kTwoPi = 6.28318530717958647692f;
+        const float sector_scale = static_cast<float>(kNumSectors) / kTwoPi;
+        const float step = m_blind_spot_fill_step;
+        const float chassis_r = m_blind_spot_chassis_radius;
+        const float obs_margin = m_blind_spot_obstacle_margin;
+        const float skip_r = m_blind_spot_existing_ground_skip;
+
+        pcl::KdTreeFLANN<pcl::PointXY> global_kd;
+        const bool has_global = !merged_global.empty();
+        if (has_global)
+        {
+            pcl::PointCloud<pcl::PointXY>::Ptr glb_2d(new pcl::PointCloud<pcl::PointXY>);
+            glb_2d->reserve(merged_global.size());
+            for (const auto &pt : merged_global.points)
+                glb_2d->push_back(pcl::PointXY{pt.x, pt.y});
+            global_kd.setInputCloud(glb_2d);
+        }
+
+        pcl::KdTreeFLANN<pcl::PointXY> ground_kd;
+        const bool check_existing = (skip_r > 0.01f && !merged_ground.empty());
+        if (check_existing)
+        {
+            pcl::PointCloud<pcl::PointXY>::Ptr gnd_2d(new pcl::PointCloud<pcl::PointXY>);
+            gnd_2d->reserve(merged_ground.size());
+            for (const auto &pt : merged_ground.points)
+                gnd_2d->push_back(pcl::PointXY{pt.x, pt.y});
+            ground_kd.setInputCloud(gnd_2d);
+        }
+
+        CloudType fill_cloud;
+        std::vector<int> nbr_idx;
+        std::vector<float> nbr_sq_d;
+        std::vector<int> g_idx;
+        std::vector<float> g_sq_d;
+
+        for (const auto &anchor : anchors)
+        {
+            auto r_it = m_blind_spot_fill_radius.find(anchor.robot_id);
+            const float fill_r = static_cast<float>(
+                (r_it != m_blind_spot_fill_radius.end()) ? r_it->second : 0.0);
+            const float max_r = std::max(fill_r, chassis_r);
+            if (fill_r <= 0.05f)
+                continue;
+
+            auto h_it = m_imu_contact_height.find(anchor.robot_id);
+            const double imu_h = (h_it != m_imu_contact_height.end()) ? h_it->second : 0.270;
+
+            const Eigen::Vector3d body_ex = anchor.global_pose.linear().col(0);
+            const Eigen::Vector3d body_ey = anchor.global_pose.linear().col(1);
+            const Eigen::Vector3d body_up = anchor.global_pose.linear().col(2);
+            if (!body_up.allFinite() || body_up.z() < 0.5)
+                continue;
+
+            const Eigen::Vector3d contact_origin =
+                anchor.global_pose.translation() - body_up * imu_h;
+            if (!contact_origin.allFinite())
+                continue;
+
+            const float sx = static_cast<float>(contact_origin.x());
+            const float sy = static_cast<float>(contact_origin.y());
+
+            std::array<float, kNumSectors> sector_nearest_block;
+            sector_nearest_block.fill(max_r + obs_margin + 1.0f);
+
+            if (has_global)
+            {
+                const float search_r = max_r + obs_margin + 0.10f;
+                nbr_idx.clear();
+                nbr_sq_d.clear();
+                if (global_kd.radiusSearch(pcl::PointXY{sx, sy}, search_r, nbr_idx, nbr_sq_d) > 0)
+                {
+                    for (std::size_t i = 0; i < nbr_idx.size(); ++i)
+                    {
+                        const auto &pt = merged_global.points[nbr_idx[i]];
+                        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                            continue;
+                        const float r_xy = std::sqrt(nbr_sq_d[i]);
+                        if (r_xy < 0.25f)
+                            continue;
+                        const Eigen::Vector3d dp(
+                            static_cast<double>(pt.x) - contact_origin.x(),
+                            static_cast<double>(pt.y) - contact_origin.y(),
+                            static_cast<double>(pt.z) - contact_origin.z());
+                        const float h = static_cast<float>(dp.dot(body_up));
+                        const bool is_obstacle = (h >= m_blind_spot_obs_min_h && h <= m_blind_spot_obs_max_h);
+                        const bool is_drop_off = (h <= -m_blind_spot_drop_depth && h >= -1.5f);
+                        if (!is_obstacle && !is_drop_off)
+                            continue;
+                        float ang = std::atan2(pt.y - sy, pt.x - sx);
+                        if (ang < 0.0f)
+                            ang += kTwoPi;
+                        const int s = std::clamp(
+                            static_cast<int>(std::floor(ang * sector_scale)), 0, kNumSectors - 1);
+                        sector_nearest_block[static_cast<std::size_t>(s)] =
+                            std::min(sector_nearest_block[static_cast<std::size_t>(s)], r_xy);
+                    }
+                }
+            }
+
+            const int n_steps = static_cast<int>(std::ceil(max_r / step));
+            for (int ix = -n_steps; ix <= n_steps; ++ix)
+            {
+                for (int iy = -n_steps; iy <= n_steps; ++iy)
+                {
+                    const float lx = static_cast<float>(ix) * step;
+                    const float ly = static_cast<float>(iy) * step;
+                    const float r_base = std::hypot(lx, ly);
+                    if (r_base > max_r)
+                        continue;
+
+                    const Eigen::Vector3d pt_map =
+                        contact_origin + body_ex * static_cast<double>(lx) + body_ey * static_cast<double>(ly);
+                    const float px = static_cast<float>(pt_map.x());
+                    const float py = static_cast<float>(pt_map.y());
+                    const float pz = static_cast<float>(pt_map.z());
+
+                    if (r_base > chassis_r)
+                    {
+                        if (r_base > fill_r)
+                            continue;
+                        const float dx = px - sx;
+                        const float dy = py - sy;
+                        const float r_xy = std::hypot(dx, dy);
+                        float ang = std::atan2(dy, dx);
+                        if (ang < 0.0f)
+                            ang += kTwoPi;
+                        const int s = std::clamp(
+                            static_cast<int>(std::floor(ang * sector_scale)), 0, kNumSectors - 1);
+                        bool blocked = false;
+                        // 5-sector (10 deg) cone prevents leaking between guardrail posts or narrow gaps.
+                        for (int ds = -2; ds <= 2; ++ds)
+                        {
+                            const int ns = (s + ds + kNumSectors) % kNumSectors;
+                            if (r_xy >= sector_nearest_block[static_cast<std::size_t>(ns)] - obs_margin)
+                            {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        if (blocked)
+                            continue;
+                    }
+
+                    if (check_existing)
+                    {
+                        g_idx.clear();
+                        g_sq_d.clear();
+                        if (ground_kd.radiusSearch(pcl::PointXY{px, py}, skip_r, g_idx, g_sq_d) > 0)
+                        {
+                            bool has_same_layer_measured = false;
+                            for (int gi : g_idx)
+                            {
+                                if (std::fabs(merged_ground.points[gi].z - pz) <= 0.45f)
+                                {
+                                    has_same_layer_measured = true;
+                                    break;
+                                }
+                            }
+                            if (has_same_layer_measured)
+                                continue;
+                        }
+                    }
+
+                    PointType pt{};
+                    pt.x = px;
+                    pt.y = py;
+                    pt.z = pz;
+                    pt.intensity = 0.0f;
+                    fill_cloud.push_back(pt);
+                }
+            }
+        }
+
+        if (fill_cloud.empty())
+            return 0;
+        merged_ground += fill_cloud;
+        return fill_cloud.size();
     }
 
     void publishCloud(
@@ -1150,6 +1368,17 @@ private:
     float m_peer_mask_z_max = 1.20f;
     double m_peer_mask_time_pad = 0.8;
     std::unordered_map<std::string, double> m_base_contact_height;
+
+    bool m_blind_spot_fill_enabled = true;
+    float m_blind_spot_fill_step = 0.18f;
+    float m_blind_spot_chassis_radius = 0.45f;
+    float m_blind_spot_obstacle_margin = 0.45f;
+    float m_blind_spot_obs_min_h = 0.12f;
+    float m_blind_spot_obs_max_h = 1.20f;
+    float m_blind_spot_drop_depth = 0.22f;
+    float m_blind_spot_existing_ground_skip = 0.22f;
+    std::unordered_map<std::string, double> m_imu_contact_height;
+    std::unordered_map<std::string, double> m_blind_spot_fill_radius;
 
     // Peer base_odom trajectory history (guarded by m_odom_mutex)
     std::mutex m_odom_mutex;

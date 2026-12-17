@@ -44,3 +44,20 @@ coop_map_merger:
     base_contact_heights:
       diff_drive: 0.1525
       ackermann: 0.296
+
+    # Near-field LiDAR vertical-FOV blind-spot ground fill (mirrors multilayer_exploration,
+    # clamped per 180-sector ray before obstacles/drop-offs and skipping measured ground)
+    blind_spot_fill_enabled: true
+    blind_spot_fill_step_m: 0.18
+    blind_spot_chassis_radius_m: 0.45
+    blind_spot_obstacle_margin_m: 0.45
+    blind_spot_obstacle_min_height_m: 0.12
+    blind_spot_obstacle_max_height_m: 1.20
+    blind_spot_drop_depth_m: 0.22
+    blind_spot_existing_ground_skip_m: 0.22
+    blind_spot_fill_radii:
+      diff_drive: 1.95
+      ackermann: 2.65
+    imu_contact_heights:
+      diff_drive: 0.270
+      ackermann: 0.580
