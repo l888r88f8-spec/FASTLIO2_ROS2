@@ -49,8 +49,12 @@ add_executable(pgo_node src/pgo_node.cpp src/ring_plane_export.cpp src/map_expor
 ament_target_dependencies(pgo_node rclcpp std_msgs sensor_msgs nav_msgs message_filters pcl_conversions tf2_ros tf2_eigen geometry_msgs visualization_msgs interface GTSAM)
 target_link_libraries(pgo_node ${PCL_LIBRARIES} ${OpenCV_LIBS} gtsam yaml-cpp)
 
+add_executable(coop_map_merger_node src/coop_map_merger_node.cpp src/map_export.cpp)
+ament_target_dependencies(coop_map_merger_node rclcpp std_msgs sensor_msgs pcl_conversions tf2_ros tf2_eigen geometry_msgs visualization_msgs interface GTSAM)
+target_link_libraries(coop_map_merger_node ${PCL_LIBRARIES} gtsam)
 
-install(TARGETS pgo_node DESTINATION lib/${PROJECT_NAME})
+
+install(TARGETS pgo_node coop_map_merger_node DESTINATION lib/${PROJECT_NAME})
 install(FILES LICENSE LICENSE.ground_segmentation DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})

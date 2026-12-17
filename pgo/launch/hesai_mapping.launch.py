@@ -110,6 +110,7 @@ def generate_launch_description():
             parameters=[{
                 'config_path': ParameterValue(pgo_config, value_type=str),
                 'lio_config_path': ParameterValue(lio_config, value_type=str),
+                'robot_id': ParameterValue(robot, value_type=str),
                 'cloud_topic': ParameterValue(['/', robot, '/fastlio2/body_cloud'], value_type=str),
                 'odom_topic': ParameterValue(['/', robot, '/fastlio2/lio_odom'], value_type=str),
                 'map_frame': ParameterValue([robot, '/map_local'], value_type=str),

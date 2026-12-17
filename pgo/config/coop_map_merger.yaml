@@ -1,0 +1,34 @@
+coop_map_merger:
+  ros__parameters:
+    global_frame: "map"
+    robots: ["diff_drive", "ackermann"]
+    anchor_robot: "diff_drive"
+
+    # Known initial poses of each robot's {robot}/map_local origin in shared `map` frame [x, y, z, roll, pitch, yaw].
+    # Default corresponds to coop_eval_arena spawn (diff_drive at map origin; ackermann at (-2.30, +2.80, 0)).
+    initial_poses:
+      diff_drive: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      ackermann: [-2.30, 2.80, 0.0, 0.0, 0.0, 0.0]
+
+    # Soft prior for non-anchor robot so cross-robot ICP loop closures can freely refine relative pose
+    non_anchor_prior_sigma_xy_m: 0.35
+    non_anchor_prior_sigma_z_m: 0.15
+    non_anchor_prior_sigma_rot_rad: 0.08
+
+    # Cross-robot overlap & coarse-to-fine ICP validation gates
+    min_overlap_area_m2: 6.0
+    max_loop_center_dist_m: 12.0
+    coarse_icp_max_corr_dist_m: 1.5
+    fine_icp_max_corr_dist_m: 0.45
+    max_icp_fitness_m2: 0.08
+    inlier_dist_thresh_m: 0.25
+    min_inlier_ratio: 0.50
+    max_correction_trans_m: 2.5
+    max_correction_rot_deg: 25.0
+    inter_loop_submap_gap: 2
+
+    # Submap-level rigid-body reconstruction parameters
+    map_voxel_size: 0.12
+    ground_voxel_size: 0.10
+    obstacle_ground_clearance_m: 0.16
+    rebuild_period_sec: 1.0

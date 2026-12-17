@@ -1,0 +1,1025 @@
+#include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <geometry_msgs/msg/transform_stamped.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
+#include <tf2_ros/transform_broadcaster.h>
+#include <tf2_eigen/tf2_eigen.hpp>
+#include <pcl_conversions/pcl_conversions.h>
+#include <pcl/common/transforms.h>
+#include <pcl/filters/voxel_grid.h>
+#include <pcl/kdtree/kdtree_flann.h>
+#include <pcl/registration/icp.h>
+
+#include <gtsam/geometry/Pose3.h>
+#include <gtsam/geometry/Rot3.h>
+#include <gtsam/inference/Symbol.h>
+#include <gtsam/nonlinear/ISAM2.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/nonlinear/Values.h>
+#include <gtsam/slam/BetweenFactor.h>
+#include <gtsam/slam/PriorFactor.h>
+
+#include "interface/msg/local_submap.hpp"
+#include "interface/srv/save_map_options.hpp"
+#include "map_export.h"
+#include "pgos/commons.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+using namespace std::chrono_literals;
+
+namespace
+{
+Eigen::Isometry3d poseMsgToIsometry(const geometry_msgs::msg::Pose &msg)
+{
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    T.translation() = Eigen::Vector3d(msg.position.x, msg.position.y, msg.position.z);
+    Eigen::Quaterniond q(msg.orientation.w, msg.orientation.x, msg.orientation.y, msg.orientation.z);
+    if (q.norm() > 1e-9)
+        q.normalize();
+    else
+        q = Eigen::Quaterniond::Identity();
+    T.linear() = q.toRotationMatrix();
+    return T;
+}
+
+Eigen::Isometry3d xyzrpyToIsometry(const std::vector<double> &v)
+{
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    if (v.size() >= 3)
+        T.translation() = Eigen::Vector3d(v[0], v[1], v[2]);
+    if (v.size() >= 6)
+    {
+        const Eigen::AngleAxisd rz(v[5], Eigen::Vector3d::UnitZ());
+        const Eigen::AngleAxisd ry(v[4], Eigen::Vector3d::UnitY());
+        const Eigen::AngleAxisd rx(v[3], Eigen::Vector3d::UnitX());
+        T.linear() = (rz * ry * rx).toRotationMatrix();
+    }
+    return T;
+}
+
+gtsam::Pose3 isometryToGtsam(const Eigen::Isometry3d &T)
+{
+    return gtsam::Pose3(gtsam::Rot3(T.linear()), gtsam::Point3(T.translation()));
+}
+
+Eigen::Isometry3d gtsamToIsometry(const gtsam::Pose3 &p)
+{
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    T.linear() = p.rotation().matrix();
+    T.translation() = p.translation();
+    return T;
+}
+
+void voxelDownsample(CloudType &cloud, float leaf_size)
+{
+    if (leaf_size <= 0.0f || cloud.empty())
+        return;
+    pcl::VoxelGrid<PointType> vg;
+    vg.setLeafSize(leaf_size, leaf_size, leaf_size);
+    CloudType::Ptr input(new CloudType(std::move(cloud)));
+    vg.setInputCloud(input);
+    vg.filter(cloud);
+}
+
+std::pair<Eigen::Vector3d, Eigen::Vector3d> transformedAabb(
+    const Eigen::Vector3f &bmin,
+    const Eigen::Vector3f &bmax,
+    const Eigen::Isometry3d &T)
+{
+    Eigen::Vector3d wmin(std::numeric_limits<double>::max(),
+                         std::numeric_limits<double>::max(),
+                         std::numeric_limits<double>::max());
+    Eigen::Vector3d wmax(std::numeric_limits<double>::lowest(),
+                         std::numeric_limits<double>::lowest(),
+                         std::numeric_limits<double>::lowest());
+    for (int ix = 0; ix < 2; ++ix)
+        for (int iy = 0; iy < 2; ++iy)
+            for (int iz = 0; iz < 2; ++iz)
+            {
+                Eigen::Vector3d c(ix ? bmax.x() : bmin.x(),
+                                  iy ? bmax.y() : bmin.y(),
+                                  iz ? bmax.z() : bmin.z());
+                Eigen::Vector3d wc = T * c;
+                wmin = wmin.cwiseMin(wc);
+                wmax = wmax.cwiseMax(wc);
+            }
+    return {wmin, wmax};
+}
+
+double aabbOverlapAreaXY(
+    const Eigen::Vector3d &min_a, const Eigen::Vector3d &max_a,
+    const Eigen::Vector3d &min_b, const Eigen::Vector3d &max_b)
+{
+    const double ox = std::min(max_a.x(), max_b.x()) - std::max(min_a.x(), min_b.x());
+    const double oy = std::min(max_a.y(), max_b.y()) - std::max(min_a.y(), min_b.y());
+    if (ox <= 0.0 || oy <= 0.0)
+        return 0.0;
+    return ox * oy;
+}
+
+double computeInlierRatio(const CloudType &aligned_src, const CloudType::ConstPtr &target, double dist_thresh)
+{
+    if (aligned_src.empty() || !target || target->empty())
+        return 0.0;
+    pcl::KdTreeFLANN<PointType> kdtree;
+    kdtree.setInputCloud(target);
+    const float sq_thresh = static_cast<float>(dist_thresh * dist_thresh);
+    std::vector<int> idx(1);
+    std::vector<float> sq_dist(1);
+    std::size_t inliers = 0;
+    for (const auto &pt : aligned_src.points)
+    {
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+            continue;
+        if (kdtree.nearestKSearch(pt, 1, idx, sq_dist) > 0 && sq_dist[0] <= sq_thresh)
+            ++inliers;
+    }
+    return static_cast<double>(inliers) / static_cast<double>(aligned_src.size());
+}
+
+std::string jsonEscape(const std::string &s)
+{
+    std::ostringstream oss;
+    for (char c : s)
+    {
+        if (c == '"' || c == '\\')
+            oss << '\\';
+        oss << c;
+    }
+    return oss.str();
+}
+}  // namespace
+
+struct StoredSubmap
+{
+    std::string robot_id;
+    unsigned char symbol_char = 'r';
+    std::uint32_t submap_id = 0;
+    builtin_interfaces::msg::Time stamp;
+    Eigen::Isometry3d local_pose = Eigen::Isometry3d::Identity();   // T_{map_local <- submap}
+    Eigen::Isometry3d global_pose = Eigen::Isometry3d::Identity();  // T_{map <- submap} (GTSAM optimized)
+    Eigen::Vector3f bbox_min_local = Eigen::Vector3f::Zero();
+    Eigen::Vector3f bbox_max_local = Eigen::Vector3f::Zero();
+    CloudType::Ptr cloud;
+    CloudType::Ptr ground_cloud;
+};
+
+struct LoopEdgeRecord
+{
+    std::string robot_a;
+    std::uint32_t submap_a = 0;
+    std::string robot_b;
+    std::uint32_t submap_b = 0;
+    bool is_inter_robot = false;
+    double fitness_m2 = 0.0;
+    double inlier_ratio = 0.0;
+};
+
+class CoopMapMergerNode : public rclcpp::Node
+{
+public:
+    CoopMapMergerNode() : Node("coop_map_merger")
+    {
+        m_global_frame = declare_parameter<std::string>("global_frame", "map");
+        m_robots = declare_parameter<std::vector<std::string>>(
+            "robots", std::vector<std::string>{"diff_drive", "ackermann"});
+        m_anchor_robot = declare_parameter<std::string>("anchor_robot", "diff_drive");
+        m_map_voxel_size = static_cast<float>(std::max(0.03, declare_parameter<double>("map_voxel_size", 0.12)));
+        m_ground_voxel_size = static_cast<float>(std::max(0.03, declare_parameter<double>("ground_voxel_size", 0.10)));
+        m_obstacle_ground_clearance = declare_parameter<double>("obstacle_ground_clearance_m", 0.16);
+        m_min_overlap_area = declare_parameter<double>("min_overlap_area_m2", 6.0);
+        m_max_loop_center_dist = declare_parameter<double>("max_loop_center_dist_m", 12.0);
+        m_coarse_icp_dist = declare_parameter<double>("coarse_icp_max_corr_dist_m", 1.5);
+        m_fine_icp_dist = declare_parameter<double>("fine_icp_max_corr_dist_m", 0.45);
+        m_max_icp_fitness = declare_parameter<double>("max_icp_fitness_m2", 0.08);
+        m_inlier_dist_thresh = declare_parameter<double>("inlier_dist_thresh_m", 0.25);
+        m_min_inlier_ratio = declare_parameter<double>("min_inlier_ratio", 0.50);
+        m_max_corr_trans = declare_parameter<double>("max_correction_trans_m", 2.5);
+        m_max_corr_rot_deg = declare_parameter<double>("max_correction_rot_deg", 25.0);
+        m_inter_loop_submap_gap = static_cast<std::uint32_t>(
+            std::max<std::int64_t>(1, declare_parameter<std::int64_t>("inter_loop_submap_gap", 2)));
+        m_rebuild_period_sec = std::max(0.2, declare_parameter<double>("rebuild_period_sec", 1.0));
+        m_soft_prior_xy = declare_parameter<double>("non_anchor_prior_sigma_xy_m", 0.35);
+        m_soft_prior_z = declare_parameter<double>("non_anchor_prior_sigma_z_m", 0.15);
+        m_soft_prior_rot = declare_parameter<double>("non_anchor_prior_sigma_rot_rad", 0.08);
+
+        // Assign unique GTSAM symbol prefixes and load initial poses in map frame
+        std::set<unsigned char> used_chars;
+        for (std::size_t i = 0; i < m_robots.size(); ++i)
+        {
+            const auto &r = m_robots[i];
+            unsigned char ch = (!r.empty() && !used_chars.count(static_cast<unsigned char>(r[0])))
+                                   ? static_cast<unsigned char>(r[0])
+                                   : static_cast<unsigned char>('a' + i);
+            while (used_chars.count(ch))
+                ++ch;
+            used_chars.insert(ch);
+            m_robot_chars[r] = ch;
+
+            std::vector<double> def_pose = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            if (r == "ackermann" && m_anchor_robot == "diff_drive")
+                def_pose = {-2.30, 2.80, 0.0, 0.0, 0.0, 0.0};
+            const auto init_vec = declare_parameter<std::vector<double>>("initial_poses." + r, def_pose);
+            const Eigen::Isometry3d T_init = xyzrpyToIsometry(init_vec);
+            m_initial_poses[r] = T_init;
+            m_map_from_local_tf[r] = T_init;
+            m_last_inter_loop_submap[r] = -1000;
+            RCLCPP_INFO(get_logger(),
+                        "Registered robot '%s' (sym='%c', anchor=%s): init_map_from_local=(%.3f, %.3f, %.3f)",
+                        r.c_str(), ch, (r == m_anchor_robot ? "yes" : "no"),
+                        T_init.translation().x(), T_init.translation().y(), T_init.translation().z());
+        }
+
+        gtsam::ISAM2Params isam_params;
+        isam_params.relinearizeThreshold = 0.01;
+        isam_params.relinearizeSkip = 1;
+        m_isam2 = std::make_shared<gtsam::ISAM2>(isam_params);
+
+        m_tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(*this);
+
+        const auto latched_qos = rclcpp::QoS(1).reliable().transient_local();
+        m_global_cloud_pub = create_publisher<sensor_msgs::msg::PointCloud2>("/coop_map/global_cloud", latched_qos);
+        m_ground_cloud_pub = create_publisher<sensor_msgs::msg::PointCloud2>("/coop_map/ground_cloud", latched_qos);
+        m_obstacle_cloud_pub = create_publisher<sensor_msgs::msg::PointCloud2>("/coop_map/obstacle_cloud", latched_qos);
+        m_loop_markers_pub = create_publisher<visualization_msgs::msg::MarkerArray>("/coop_map/loop_markers", latched_qos);
+        m_status_pub = create_publisher<std_msgs::msg::String>("/coop_map/status", latched_qos);
+
+        m_save_srv = create_service<interface::srv::SaveMapOptions>(
+            "/coop_map/save_maps",
+            std::bind(&CoopMapMergerNode::onSaveMaps, this, std::placeholders::_1, std::placeholders::_2));
+
+        for (const auto &r : m_robots)
+        {
+            const std::string topic = "/" + r + "/pgo/submap";
+            m_submap_subs.push_back(create_subscription<interface::msg::LocalSubmap>(
+                topic, rclcpp::QoS(20).reliable(),
+                [this](const interface::msg::LocalSubmap::ConstSharedPtr msg) {
+                    {
+                        std::lock_guard<std::mutex> lock(m_queue_mutex);
+                        m_pending_submaps.push_back(msg);
+                    }
+                    m_queue_cv.notify_one();
+                }));
+            RCLCPP_INFO(get_logger(), "Subscribed to %s", topic.c_str());
+        }
+
+        m_tf_timer = create_wall_timer(100ms, std::bind(&CoopMapMergerNode::publishMapToLocalTFs, this));
+        m_worker = std::thread(&CoopMapMergerNode::workerLoop, this);
+        RCLCPP_INFO(get_logger(), "coop_map_merger started (%zu robots, global_frame=%s)",
+                    m_robots.size(), m_global_frame.c_str());
+    }
+
+    ~CoopMapMergerNode() override
+    {
+        stopWorker();
+    }
+
+    void stopWorker()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            m_stop = true;
+        }
+        m_queue_cv.notify_all();
+        if (m_worker.joinable())
+            m_worker.join();
+    }
+
+private:
+    void publishMapToLocalTFs()
+    {
+        std::vector<geometry_msgs::msg::TransformStamped> tfs;
+        const auto stamp = now();
+        {
+            std::lock_guard<std::mutex> lock(m_tf_mutex);
+            tfs.reserve(m_map_from_local_tf.size());
+            for (const auto &[robot, T] : m_map_from_local_tf)
+            {
+                auto msg = tf2::eigenToTransform(T);
+                msg.header.stamp = stamp;
+                msg.header.frame_id = m_global_frame;
+                msg.child_frame_id = robot + "/map_local";
+                tfs.push_back(std::move(msg));
+            }
+        }
+        if (!tfs.empty())
+            m_tf_broadcaster->sendTransform(tfs);
+    }
+
+    void workerLoop()
+    {
+        auto last_rebuild = std::chrono::steady_clock::now() - 10s;
+        while (true)
+        {
+            interface::msg::LocalSubmap::ConstSharedPtr msg;
+            {
+                std::unique_lock<std::mutex> lock(m_queue_mutex);
+                m_queue_cv.wait_for(lock, 200ms, [&]() { return m_stop || !m_pending_submaps.empty(); });
+                if (m_stop)
+                    return;
+                if (!m_pending_submaps.empty())
+                {
+                    msg = m_pending_submaps.front();
+                    m_pending_submaps.pop_front();
+                }
+            }
+
+            if (msg)
+            {
+                processSubmap(*msg);
+                m_map_dirty = true;
+            }
+
+            const auto t_now = std::chrono::steady_clock::now();
+            const double dt = std::chrono::duration<double>(t_now - last_rebuild).count();
+            if (m_map_dirty && dt >= m_rebuild_period_sec)
+            {
+                rebuildAndPublishMaps();
+                last_rebuild = std::chrono::steady_clock::now();
+                m_map_dirty = false;
+            }
+        }
+    }
+
+    void processSubmap(const interface::msg::LocalSubmap &msg)
+    {
+        std::lock_guard<std::mutex> lock(m_graph_mutex);
+        const std::string &robot = msg.robot_id;
+        auto sym_it = m_robot_chars.find(robot);
+        if (sym_it == m_robot_chars.end())
+        {
+            RCLCPP_WARN(get_logger(), "Ignoring submap from unregistered robot '%s'", robot.c_str());
+            return;
+        }
+        const unsigned char sym_ch = sym_it->second;
+        auto &r_submaps = m_submaps[robot];
+        if (r_submaps.count(msg.submap_id))
+        {
+            RCLCPP_WARN(get_logger(), "Duplicate submap %s#%u ignored", robot.c_str(), msg.submap_id);
+            return;
+        }
+
+        StoredSubmap sm;
+        sm.robot_id = robot;
+        sm.symbol_char = sym_ch;
+        sm.submap_id = msg.submap_id;
+        sm.stamp = msg.header.stamp;
+        sm.local_pose = poseMsgToIsometry(msg.local_pose);
+        sm.bbox_min_local = Eigen::Vector3f(msg.bbox_min_local[0], msg.bbox_min_local[1], msg.bbox_min_local[2]);
+        sm.bbox_max_local = Eigen::Vector3f(msg.bbox_max_local[0], msg.bbox_max_local[1], msg.bbox_max_local[2]);
+        sm.cloud = CloudType::Ptr(new CloudType);
+        sm.ground_cloud = CloudType::Ptr(new CloudType);
+        pcl::fromROSMsg(msg.cloud, *sm.cloud);
+        pcl::fromROSMsg(msg.ground_cloud, *sm.ground_cloud);
+
+        const gtsam::Symbol key(sym_ch, msg.submap_id);
+        gtsam::NonlinearFactorGraph new_factors;
+        gtsam::Values new_values;
+
+        Eigen::Isometry3d init_global = Eigen::Isometry3d::Identity();
+        if (r_submaps.empty())
+        {
+            init_global = m_initial_poses[robot] * sm.local_pose;
+            gtsam::Vector6 sigmas;
+            if (robot == m_anchor_robot)
+                sigmas << 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4;
+            else
+                sigmas << m_soft_prior_rot, m_soft_prior_rot, m_soft_prior_rot,
+                    m_soft_prior_xy, m_soft_prior_xy, m_soft_prior_z;
+            auto prior_noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
+            new_factors.add(gtsam::PriorFactor<gtsam::Pose3>(key, isometryToGtsam(init_global), prior_noise));
+        }
+        else
+        {
+            // Chain from the immediately preceding submap
+            const auto prev_it = std::prev(r_submaps.end());
+            const auto &prev_sm = prev_it->second;
+            const Eigen::Isometry3d odom_delta = poseMsgToIsometry(msg.odom_delta);
+            init_global = prev_sm.global_pose * odom_delta;
+
+            gtsam::Vector6 odom_sigmas;
+            odom_sigmas << 0.015, 0.015, 0.015, 0.05, 0.05, 0.03;
+            auto odom_noise = gtsam::noiseModel::Diagonal::Sigmas(odom_sigmas);
+            new_factors.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                gtsam::Symbol(sym_ch, prev_sm.submap_id), key, isometryToGtsam(odom_delta), odom_noise));
+        }
+
+        // Optional intra-robot loop closure forwarded from local PGO
+        if (msg.has_intra_loop && r_submaps.count(msg.intra_loop_target_submap))
+        {
+            const Eigen::Isometry3d loop_delta = poseMsgToIsometry(msg.intra_loop_delta);
+            gtsam::Vector6 loop_sigmas;
+            loop_sigmas << 0.03, 0.03, 0.03, 0.08, 0.08, 0.06;
+            auto robust_noise = gtsam::noiseModel::Robust::Create(
+                gtsam::noiseModel::mEstimator::Huber::Create(1.345),
+                gtsam::noiseModel::Diagonal::Sigmas(loop_sigmas));
+            new_factors.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                gtsam::Symbol(sym_ch, msg.intra_loop_target_submap), key, isometryToGtsam(loop_delta), robust_noise));
+            m_loop_edges.push_back(
+                {robot, msg.intra_loop_target_submap, robot, msg.submap_id, false, 0.0, 1.0});
+            ++m_intra_loop_count;
+        }
+
+        sm.global_pose = init_global;
+        new_values.insert(key, isometryToGtsam(init_global));
+
+        // Update graph with new submap node first
+        m_isam2->update(new_factors, new_values);
+        m_isam2->update();
+        r_submaps.emplace(msg.submap_id, std::move(sm));
+        refreshEstimatesLocked();
+
+        // Check cross-robot AABB overlap & attempt coarse-to-fine ICP loop closure
+        tryCrossRobotLoopLocked(robot, msg.submap_id);
+    }
+
+    CloudType::Ptr buildLocalTargetCloudLocked(
+        const std::string &other_robot, std::uint32_t center_id, float voxel_size) const
+    {
+        const auto &other_map = m_submaps.at(other_robot);
+        const auto &center_sm = other_map.at(center_id);
+        const Eigen::Isometry3d T_center_inv = center_sm.global_pose.inverse();
+
+        CloudType::Ptr merged(new CloudType);
+        for (int delta = -1; delta <= 1; ++delta)
+        {
+            const std::int64_t nid = static_cast<std::int64_t>(center_id) + delta;
+            if (nid < 0)
+                continue;
+            auto it = other_map.find(static_cast<std::uint32_t>(nid));
+            if (it == other_map.end() || !it->second.cloud || it->second.cloud->empty())
+                continue;
+            if (delta == 0)
+            {
+                *merged += *(it->second.cloud);
+            }
+            else
+            {
+                const Eigen::Isometry3d T_rel = T_center_inv * it->second.global_pose;
+                CloudType transformed;
+                pcl::transformPointCloud(*(it->second.cloud), transformed, T_rel.matrix().cast<float>().eval());
+                *merged += transformed;
+            }
+        }
+        voxelDownsample(*merged, voxel_size);
+        return merged;
+    }
+
+    void tryCrossRobotLoopLocked(const std::string &robot, std::uint32_t submap_id)
+    {
+        if (static_cast<std::int64_t>(submap_id) - m_last_inter_loop_submap[robot] <
+            static_cast<std::int64_t>(m_inter_loop_submap_gap))
+            return;
+
+        const auto &cur_sm = m_submaps.at(robot).at(submap_id);
+        if (!cur_sm.cloud || cur_sm.cloud->size() < 80)
+            return;
+
+        const auto [cur_min, cur_max] =
+            transformedAabb(cur_sm.bbox_min_local, cur_sm.bbox_max_local, cur_sm.global_pose);
+
+        // Find best overlapping submap from any other robot
+        std::string best_other;
+        std::uint32_t best_other_id = 0;
+        double best_overlap = 0.0;
+        for (const auto &[other_robot, other_map] : m_submaps)
+        {
+            if (other_robot == robot)
+                continue;
+            for (const auto &[oid, osm] : other_map)
+            {
+                if (!osm.cloud || osm.cloud->size() < 80)
+                    continue;
+                const double center_dist =
+                    (cur_sm.global_pose.translation() - osm.global_pose.translation()).norm();
+                if (center_dist > m_max_loop_center_dist)
+                    continue;
+                const auto [o_min, o_max] =
+                    transformedAabb(osm.bbox_min_local, osm.bbox_max_local, osm.global_pose);
+                const double overlap = aabbOverlapAreaXY(cur_min, cur_max, o_min, o_max);
+                if (overlap >= m_min_overlap_area && overlap > best_overlap)
+                {
+                    best_overlap = overlap;
+                    best_other = other_robot;
+                    best_other_id = oid;
+                }
+            }
+        }
+
+        if (best_other.empty())
+            return;
+
+        const auto &tgt_sm = m_submaps.at(best_other).at(best_other_id);
+        const Eigen::Isometry3d T_init = tgt_sm.global_pose.inverse() * cur_sm.global_pose;
+
+        // Prepare source cloud in candidate submap frame (via current pose guess)
+        CloudType::Ptr src_coarse(new CloudType);
+        pcl::transformPointCloud(*cur_sm.cloud, *src_coarse, T_init.matrix().cast<float>().eval());
+        voxelDownsample(*src_coarse, 0.20f);
+        CloudType::Ptr tgt_coarse = buildLocalTargetCloudLocked(best_other, best_other_id, 0.20f);
+        if (src_coarse->size() < 50 || tgt_coarse->size() < 50)
+            return;
+
+        // Stage 1: Coarse ICP
+        pcl::IterativeClosestPoint<PointType, PointType> icp_coarse;
+        icp_coarse.setMaximumIterations(25);
+        icp_coarse.setMaxCorrespondenceDistance(m_coarse_icp_dist);
+        icp_coarse.setTransformationEpsilon(1e-5);
+        icp_coarse.setEuclideanFitnessEpsilon(1e-5);
+        icp_coarse.setInputSource(src_coarse);
+        icp_coarse.setInputTarget(tgt_coarse);
+        CloudType aligned_coarse;
+        icp_coarse.align(aligned_coarse);
+        if (!icp_coarse.hasConverged())
+            return;
+        const Eigen::Matrix4d T_coarse = icp_coarse.getFinalTransformation().cast<double>();
+
+        // Stage 2: Fine ICP
+        CloudType::Ptr src_fine(new CloudType);
+        const Eigen::Matrix4f T_fine_init = (T_coarse * T_init.matrix()).cast<float>();
+        pcl::transformPointCloud(*cur_sm.cloud, *src_fine, T_fine_init);
+        voxelDownsample(*src_fine, 0.10f);
+        CloudType::Ptr tgt_fine = buildLocalTargetCloudLocked(best_other, best_other_id, 0.10f);
+
+        pcl::IterativeClosestPoint<PointType, PointType> icp_fine;
+        icp_fine.setMaximumIterations(40);
+        icp_fine.setMaxCorrespondenceDistance(m_fine_icp_dist);
+        icp_fine.setTransformationEpsilon(1e-6);
+        icp_fine.setEuclideanFitnessEpsilon(1e-6);
+        icp_fine.setInputSource(src_fine);
+        icp_fine.setInputTarget(tgt_fine);
+        CloudType aligned_fine;
+        icp_fine.align(aligned_fine);
+
+        ++m_inter_icp_attempts;
+        if (!icp_fine.hasConverged())
+            return;
+
+        const double fitness = icp_fine.getFitnessScore(m_fine_icp_dist);
+        const double inlier_ratio = computeInlierRatio(aligned_fine, tgt_fine, m_inlier_dist_thresh);
+        const Eigen::Matrix4d T_corr = icp_fine.getFinalTransformation().cast<double>() * T_coarse;
+        const double corr_trans = T_corr.block<3, 1>(0, 3).norm();
+        const Eigen::AngleAxisd corr_aa(T_corr.block<3, 3>(0, 0));
+        const double corr_rot_deg = std::abs(corr_aa.angle()) * 180.0 / M_PI;
+
+        if (fitness > m_max_icp_fitness || inlier_ratio < m_min_inlier_ratio ||
+            corr_trans > m_max_corr_trans || corr_rot_deg > m_max_corr_rot_deg)
+        {
+            RCLCPP_INFO(get_logger(),
+                        "Rejected cross-robot ICP %s#%u <-> %s#%u (overlap=%.1fm2, fit=%.4f, inlier=%.2f, dt=%.2fm, dr=%.1fdeg)",
+                        best_other.c_str(), best_other_id, robot.c_str(), submap_id,
+                        best_overlap, fitness, inlier_ratio, corr_trans, corr_rot_deg);
+            return;
+        }
+
+        // Accepted cross-robot loop closure!
+        Eigen::Isometry3d T_between = Eigen::Isometry3d::Identity();
+        T_between.matrix() = T_corr * T_init.matrix();
+        // Re-orthonormalize rotation
+        Eigen::Quaterniond q_orth(T_between.linear());
+        q_orth.normalize();
+        T_between.linear() = q_orth.toRotationMatrix();
+
+        const double sigma_t = std::clamp(std::sqrt(std::max(1e-4, fitness)), 0.03, 0.25);
+        const double sigma_r = std::clamp(sigma_t * 0.4, 0.015, 0.12);
+        gtsam::Vector6 sigmas;
+        sigmas << sigma_r, sigma_r, sigma_r, sigma_t, sigma_t, sigma_t;
+        auto robust_noise = gtsam::noiseModel::Robust::Create(
+            gtsam::noiseModel::mEstimator::Huber::Create(1.345),
+            gtsam::noiseModel::Diagonal::Sigmas(sigmas));
+
+        gtsam::NonlinearFactorGraph loop_graph;
+        loop_graph.add(gtsam::BetweenFactor<gtsam::Pose3>(
+            gtsam::Symbol(m_robot_chars[best_other], best_other_id),
+            gtsam::Symbol(m_robot_chars[robot], submap_id),
+            isometryToGtsam(T_between),
+            robust_noise));
+
+        m_isam2->update(loop_graph, gtsam::Values{});
+        for (int k = 0; k < 3; ++k)
+            m_isam2->update();
+
+        refreshEstimatesLocked();
+        m_last_inter_loop_submap[robot] = static_cast<std::int64_t>(submap_id);
+        ++m_inter_loop_count;
+        m_last_icp_fitness = fitness;
+        m_last_icp_inlier_ratio = inlier_ratio;
+        m_loop_edges.push_back(
+            {best_other, best_other_id, robot, submap_id, true, fitness, inlier_ratio});
+
+        RCLCPP_INFO(get_logger(),
+                    "Accepted cross-robot loop #%zu: %s#%u <-> %s#%u (overlap=%.1fm2, fit=%.4f, inlier=%.2f, dt=%.2fm, dr=%.1fdeg)",
+                    m_inter_loop_count, best_other.c_str(), best_other_id, robot.c_str(), submap_id,
+                    best_overlap, fitness, inlier_ratio, corr_trans, corr_rot_deg);
+    }
+
+    void refreshEstimatesLocked()
+    {
+        const gtsam::Values est = m_isam2->calculateBestEstimate();
+        std::unordered_map<std::string, Eigen::Isometry3d> updated_tfs;
+        for (auto &[robot, rmap] : m_submaps)
+        {
+            const unsigned char ch = m_robot_chars[robot];
+            for (auto &[sid, sm] : rmap)
+            {
+                const gtsam::Symbol key(ch, sid);
+                if (est.exists(key))
+                    sm.global_pose = gtsamToIsometry(est.at<gtsam::Pose3>(key));
+            }
+            if (!rmap.empty())
+            {
+                const auto &latest = rmap.rbegin()->second;
+                // T_{map <- map_local} = T_{map <- latest_submap} * (T_{map_local <- latest_submap})^{-1}
+                updated_tfs[robot] = latest.global_pose * latest.local_pose.inverse();
+            }
+        }
+        if (!updated_tfs.empty())
+        {
+            std::lock_guard<std::mutex> tf_lock(m_tf_mutex);
+            for (const auto &[robot, T] : updated_tfs)
+                m_map_from_local_tf[robot] = T;
+        }
+    }
+
+    void rebuildAndPublishMaps()
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+
+        CloudType merged_global;
+        CloudType merged_ground;
+        visualization_msgs::msg::MarkerArray loop_markers;
+        std::string status_json;
+        const auto stamp = now();
+
+        {
+            std::lock_guard<std::mutex> lock(m_graph_mutex);
+            // Submap-level rigid-body reconstruction: freshly project every immutable submap
+            // by its latest optimized global pose (zero incremental voxel retraction ghosting).
+            for (const auto &[robot, rmap] : m_submaps)
+            {
+                for (const auto &[sid, sm] : rmap)
+                {
+                    const Eigen::Matrix4f M = sm.global_pose.matrix().cast<float>();
+                    if (sm.cloud && !sm.cloud->empty())
+                    {
+                        CloudType tf_c;
+                        pcl::transformPointCloud(*sm.cloud, tf_c, M);
+                        merged_global += tf_c;
+                    }
+                    if (sm.ground_cloud && !sm.ground_cloud->empty())
+                    {
+                        CloudType tf_g;
+                        pcl::transformPointCloud(*sm.ground_cloud, tf_g, M);
+                        merged_ground += tf_g;
+                    }
+                }
+            }
+
+            loop_markers = buildLoopMarkersLocked(stamp);
+            status_json = buildStatusJsonLocked();
+        }
+
+        voxelDownsample(merged_global, m_map_voxel_size);
+        voxelDownsample(merged_ground, m_ground_voxel_size);
+
+        // Derive non-ground obstacle cloud from rigid global & ground clouds
+        CloudType merged_obstacles;
+        if (!merged_global.empty())
+        {
+            if (!merged_ground.empty())
+            {
+                pcl::PointCloud<pcl::PointXY>::Ptr gnd_2d(new pcl::PointCloud<pcl::PointXY>);
+                gnd_2d->reserve(merged_ground.size());
+                for (const auto &pt : merged_ground.points)
+                    gnd_2d->push_back(pcl::PointXY{pt.x, pt.y});
+                pcl::KdTreeFLANN<pcl::PointXY> gnd_kd;
+                gnd_kd.setInputCloud(gnd_2d);
+                std::vector<int> idx(1);
+                std::vector<float> sq_d(1);
+                merged_obstacles.reserve(merged_global.size() / 2);
+                for (const auto &pt : merged_global.points)
+                {
+                    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                        continue;
+                    pcl::PointXY q{pt.x, pt.y};
+                    if (gnd_kd.nearestKSearch(q, 1, idx, sq_d) > 0 && sq_d[0] <= 0.35f * 0.35f)
+                    {
+                        const float gz = merged_ground.points[idx[0]].z;
+                        if (pt.z - gz > static_cast<float>(m_obstacle_ground_clearance))
+                            merged_obstacles.push_back(pt);
+                    }
+                    else if (pt.z > static_cast<float>(m_obstacle_ground_clearance))
+                    {
+                        merged_obstacles.push_back(pt);
+                    }
+                }
+            }
+            else
+            {
+                for (const auto &pt : merged_global.points)
+                {
+                    if (std::isfinite(pt.z) && pt.z > static_cast<float>(m_obstacle_ground_clearance))
+                        merged_obstacles.push_back(pt);
+                }
+            }
+        }
+
+        const double rebuild_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        m_last_rebuild_ms = rebuild_ms;
+
+        {
+            std::lock_guard<std::mutex> lock(m_cached_map_mutex);
+            m_cached_global = merged_global;
+            m_cached_ground = merged_ground;
+        }
+
+        publishCloud(merged_global, *m_global_cloud_pub, stamp);
+        publishCloud(merged_ground, *m_ground_cloud_pub, stamp);
+        publishCloud(merged_obstacles, *m_obstacle_cloud_pub, stamp);
+        m_loop_markers_pub->publish(loop_markers);
+
+        std_msgs::msg::String st;
+        st.data = status_json;
+        m_status_pub->publish(st);
+    }
+
+    void publishCloud(
+        const CloudType &cloud,
+        rclcpp::Publisher<sensor_msgs::msg::PointCloud2> &pub,
+        const rclcpp::Time &stamp) const
+    {
+        sensor_msgs::msg::PointCloud2 msg;
+        pcl::toROSMsg(cloud, msg);
+        msg.header.frame_id = m_global_frame;
+        msg.header.stamp = stamp;
+        pub.publish(msg);
+    }
+
+    visualization_msgs::msg::MarkerArray buildLoopMarkersLocked(const rclcpp::Time &stamp) const
+    {
+        visualization_msgs::msg::MarkerArray arr;
+        visualization_msgs::msg::Marker clear;
+        clear.action = visualization_msgs::msg::Marker::DELETEALL;
+        arr.markers.push_back(clear);
+
+        int id = 1;
+        for (std::size_t ri = 0; ri < m_robots.size(); ++ri)
+        {
+            const auto &r = m_robots[ri];
+            auto it = m_submaps.find(r);
+            if (it == m_submaps.end() || it->second.empty())
+                continue;
+            visualization_msgs::msg::Marker nodes;
+            nodes.header.frame_id = m_global_frame;
+            nodes.header.stamp = stamp;
+            nodes.ns = "submaps_" + r;
+            nodes.id = id++;
+            nodes.type = visualization_msgs::msg::Marker::SPHERE_LIST;
+            nodes.action = visualization_msgs::msg::Marker::ADD;
+            nodes.scale.x = nodes.scale.y = nodes.scale.z = 0.28;
+            nodes.color.r = (ri == 0) ? 0.15f : 0.95f;
+            nodes.color.g = (ri == 0) ? 0.65f : 0.45f;
+            nodes.color.b = (ri == 0) ? 0.95f : 0.15f;
+            nodes.color.a = 1.0f;
+
+            visualization_msgs::msg::Marker traj;
+            traj.header = nodes.header;
+            traj.ns = "odom_" + r;
+            traj.id = id++;
+            traj.type = visualization_msgs::msg::Marker::LINE_STRIP;
+            traj.action = visualization_msgs::msg::Marker::ADD;
+            traj.scale.x = 0.08;
+            traj.color = nodes.color;
+
+            for (const auto &[sid, sm] : it->second)
+            {
+                geometry_msgs::msg::Point p;
+                p.x = sm.global_pose.translation().x();
+                p.y = sm.global_pose.translation().y();
+                p.z = sm.global_pose.translation().z();
+                nodes.points.push_back(p);
+                traj.points.push_back(p);
+            }
+            arr.markers.push_back(std::move(nodes));
+            arr.markers.push_back(std::move(traj));
+        }
+
+        if (!m_loop_edges.empty())
+        {
+            visualization_msgs::msg::Marker inter_lines;
+            inter_lines.header.frame_id = m_global_frame;
+            inter_lines.header.stamp = stamp;
+            inter_lines.ns = "inter_robot_loops";
+            inter_lines.id = id++;
+            inter_lines.type = visualization_msgs::msg::Marker::LINE_LIST;
+            inter_lines.action = visualization_msgs::msg::Marker::ADD;
+            inter_lines.scale.x = 0.12;
+            inter_lines.color.r = 0.1f;
+            inter_lines.color.g = 0.95f;
+            inter_lines.color.b = 0.25f;
+            inter_lines.color.a = 1.0f;
+
+            for (const auto &e : m_loop_edges)
+            {
+                if (!e.is_inter_robot)
+                    continue;
+                const auto &pa = m_submaps.at(e.robot_a).at(e.submap_a).global_pose.translation();
+                const auto &pb = m_submaps.at(e.robot_b).at(e.submap_b).global_pose.translation();
+                geometry_msgs::msg::Point p1, p2;
+                p1.x = pa.x(); p1.y = pa.y(); p1.z = pa.z();
+                p2.x = pb.x(); p2.y = pb.y(); p2.z = pb.z();
+                inter_lines.points.push_back(p1);
+                inter_lines.points.push_back(p2);
+            }
+            if (!inter_lines.points.empty())
+                arr.markers.push_back(std::move(inter_lines));
+        }
+        return arr;
+    }
+
+    std::string buildStatusJsonLocked() const
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4);
+        oss << "{\"global_frame\":\"" << jsonEscape(m_global_frame) << "\""
+            << ",\"intra_loops\":" << m_intra_loop_count
+            << ",\"inter_loops\":" << m_inter_loop_count
+            << ",\"inter_icp_attempts\":" << m_inter_icp_attempts
+            << ",\"last_icp_fitness_m2\":" << m_last_icp_fitness
+            << ",\"last_icp_inlier_ratio\":" << m_last_icp_inlier_ratio
+            << ",\"last_rebuild_ms\":" << m_last_rebuild_ms
+            << ",\"submaps\":{";
+        bool first = true;
+        for (const auto &r : m_robots)
+        {
+            if (!first)
+                oss << ",";
+            first = false;
+            auto it = m_submaps.find(r);
+            oss << "\"" << jsonEscape(r) << "\":" << (it == m_submaps.end() ? 0 : it->second.size());
+        }
+        oss << "}}";
+        return oss.str();
+    }
+
+    void onSaveMaps(
+        const std::shared_ptr<interface::srv::SaveMapOptions::Request> req,
+        std::shared_ptr<interface::srv::SaveMapOptions::Response> res)
+    {
+        namespace fs = std::filesystem;
+        try
+        {
+            // Force a fresh rigid rebuild before saving so exported PCD matches latest optimized poses
+            rebuildAndPublishMaps();
+
+            CloudType global_copy;
+            CloudType ground_copy;
+            {
+                std::lock_guard<std::mutex> lock(m_cached_map_mutex);
+                global_copy = m_cached_global;
+                ground_copy = m_cached_ground;
+            }
+            if (global_copy.empty())
+                throw std::runtime_error("No merged submap points available to save");
+
+            const fs::path target = fs::path(req->destination).lexically_normal();
+            if (!target.is_absolute() || target == target.root_path() || !fs::is_directory(target.parent_path()))
+                throw std::invalid_argument("Destination must be an absolute path under an existing parent directory");
+
+            if (req->resolution > 0.0)
+                voxelDownsample(global_copy, static_cast<float>(req->resolution));
+            if (req->ground_resolution > 0.0)
+                voxelDownsample(ground_copy, static_cast<float>(req->ground_resolution));
+
+            fs::create_directories(target);
+            writeHesaiMaps(target, global_copy, ground_copy);
+
+            // Write M02/M03 provenance manifest
+            std::ofstream mf(target / "coop_map_manifest.yaml");
+            {
+                std::lock_guard<std::mutex> lock(m_graph_mutex);
+                mf << "global_frame: " << m_global_frame << "\n";
+                mf << "anchor_robot: " << m_anchor_robot << "\n";
+                mf << "intra_loops: " << m_intra_loop_count << "\n";
+                mf << "inter_loops: " << m_inter_loop_count << "\n";
+                mf << "global_points: " << global_copy.size() << "\n";
+                mf << "ground_points: " << ground_copy.size() << "\n";
+                mf << "submaps:\n";
+                for (const auto &r : m_robots)
+                {
+                    auto it = m_submaps.find(r);
+                    mf << "  " << r << ": " << (it == m_submaps.end() ? 0 : it->second.size()) << "\n";
+                }
+            }
+            mf.close();
+
+            res->success = true;
+            res->message = fs::canonical(target).string();
+            RCLCPP_INFO(get_logger(), "Saved merged coop map to %s (global=%zu, ground=%zu)",
+                        res->message.c_str(), global_copy.size(), ground_copy.size());
+        }
+        catch (const std::exception &e)
+        {
+            res->success = false;
+            res->message = e.what();
+            RCLCPP_ERROR(get_logger(), "Failed to save merged coop map: %s", e.what());
+        }
+    }
+
+    // Parameters
+    std::string m_global_frame;
+    std::vector<std::string> m_robots;
+    std::string m_anchor_robot;
+    float m_map_voxel_size = 0.12f;
+    float m_ground_voxel_size = 0.10f;
+    double m_obstacle_ground_clearance = 0.16;
+    double m_min_overlap_area = 6.0;
+    double m_max_loop_center_dist = 12.0;
+    double m_coarse_icp_dist = 1.5;
+    double m_fine_icp_dist = 0.45;
+    double m_max_icp_fitness = 0.08;
+    double m_inlier_dist_thresh = 0.25;
+    double m_min_inlier_ratio = 0.50;
+    double m_max_corr_trans = 2.5;
+    double m_max_corr_rot_deg = 25.0;
+    std::uint32_t m_inter_loop_submap_gap = 2;
+    double m_rebuild_period_sec = 1.0;
+    double m_soft_prior_xy = 0.35;
+    double m_soft_prior_z = 0.15;
+    double m_soft_prior_rot = 0.08;
+
+    // Graph state (guarded by m_graph_mutex)
+    std::mutex m_graph_mutex;
+    std::unordered_map<std::string, unsigned char> m_robot_chars;
+    std::unordered_map<std::string, Eigen::Isometry3d> m_initial_poses;
+    std::unordered_map<std::string, std::map<std::uint32_t, StoredSubmap>> m_submaps;
+    std::unordered_map<std::string, std::int64_t> m_last_inter_loop_submap;
+    std::vector<LoopEdgeRecord> m_loop_edges;
+    std::shared_ptr<gtsam::ISAM2> m_isam2;
+    std::size_t m_intra_loop_count = 0;
+    std::size_t m_inter_loop_count = 0;
+    std::size_t m_inter_icp_attempts = 0;
+    double m_last_icp_fitness = 0.0;
+    double m_last_icp_inlier_ratio = 0.0;
+    double m_last_rebuild_ms = 0.0;
+
+    // TF state (guarded by m_tf_mutex)
+    std::mutex m_tf_mutex;
+    std::unordered_map<std::string, Eigen::Isometry3d> m_map_from_local_tf;
+
+    // Cached merged map for save service (guarded by m_cached_map_mutex)
+    std::mutex m_cached_map_mutex;
+    CloudType m_cached_global;
+    CloudType m_cached_ground;
+
+    // Worker queue
+    std::mutex m_queue_mutex;
+    std::condition_variable m_queue_cv;
+    std::deque<interface::msg::LocalSubmap::ConstSharedPtr> m_pending_submaps;
+    bool m_stop = false;
+    bool m_map_dirty = false;
+    std::thread m_worker;
+
+    // ROS interfaces
+    std::shared_ptr<tf2_ros::TransformBroadcaster> m_tf_broadcaster;
+    rclcpp::TimerBase::SharedPtr m_tf_timer;
+    std::vector<rclcpp::Subscription<interface::msg::LocalSubmap>::SharedPtr> m_submap_subs;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_global_cloud_pub;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_ground_cloud_pub;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_obstacle_cloud_pub;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr m_loop_markers_pub;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr m_status_pub;
+    rclcpp::Service<interface::srv::SaveMapOptions>::SharedPtr m_save_srv;
+};
+
+int main(int argc, char **argv)
+{
+    rclcpp::init(argc, argv);
+    auto node = std::make_shared<CoopMapMergerNode>();
+    rclcpp::spin(node);
+    node->stopWorker();
+    node.reset();
+    rclcpp::shutdown();
+    return 0;
+}

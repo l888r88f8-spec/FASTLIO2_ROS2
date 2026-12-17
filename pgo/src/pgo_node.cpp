@@ -12,8 +12,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <limits>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 #include <message_filters/subscriber.h>
 #include <message_filters/synchronizer.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -29,6 +31,7 @@
 #include "pgos/simple_pgo.h"
 #include "ring_plane_export.h"
 #include "map_export.h"
+#include "interface/msg/local_submap.hpp"
 #include "interface/srv/save_map_options.hpp"
 #include "interface/srv/save_maps.hpp"
 #include <pcl/io/io.h>
@@ -103,6 +106,23 @@ public:
             nullptr, [this](const rcl_time_jump_t &) {m_clock_rewound = true;}, rewind);
         configureSynchronizer();
         m_timer = this->create_wall_timer(50ms, std::bind(&PGONode::timerCB, this));
+        m_submap_pub = this->create_publisher<interface::msg::LocalSubmap>(
+            "submap", rclcpp::QoS(20).reliable());
+        m_robot_id = declare_parameter<std::string>("robot_id", "");
+        if (m_robot_id.empty())
+        {
+            std::string ns = this->get_namespace();
+            while (!ns.empty() && ns.front() == '/')
+                ns.erase(ns.begin());
+            const auto slash = ns.find('/');
+            m_robot_id = (slash == std::string::npos) ? ns : ns.substr(0, slash);
+            if (m_robot_id.empty())
+                m_robot_id = "robot";
+        }
+        m_submap_max_keyframes = static_cast<std::size_t>(
+            std::max<std::int64_t>(2, declare_parameter<std::int64_t>("submap_max_keyframes", 8)));
+        m_submap_max_distance = std::max(0.5, declare_parameter<double>("submap_max_distance", 3.0));
+        m_submap_voxel_size = static_cast<float>(std::max(0.02, declare_parameter<double>("submap_voxel_size", 0.10)));
         m_save_map_srv = this->create_service<interface::srv::SaveMaps>("save_maps", std::bind(&PGONode::saveMapsCB, this, std::placeholders::_1, std::placeholders::_2));
         if (m_ring_plane)
         {
@@ -426,6 +446,12 @@ public:
                 }
                 m_saved_ground.clear();
                 m_has_saved_ground = false;
+                m_next_submap_id = 0;
+                m_submap_start_kf = 0;
+                m_emitted_loop_count = 0;
+                m_kf_to_submap.clear();
+                m_submap_anchor_kfs.clear();
+                m_has_prev_submap = false;
                 visualization_msgs::msg::MarkerArray markers;
                 visualization_msgs::msg::Marker clear;
                 clear.action = visualization_msgs::msg::Marker::DELETEALL;
@@ -467,6 +493,7 @@ public:
                         m_cached_offset_t = m_pgo->offsetT();
                     }
                     publishLoopMarkers(cur_time);
+                    maybePublishSubmapLocked(cur_time);
                 }
             }
 
@@ -571,6 +598,152 @@ public:
         base.child_frame_id = m_base_frame;
         base.pose.pose = tf2::toMsg(map_from_base);
         m_base_odom_pub->publish(base);
+    }
+
+    void maybePublishSubmapLocked(const builtin_interfaces::msg::Time &stamp)
+    {
+        if (!m_submap_pub)
+            return;
+        const auto &keyframes = m_pgo->keyPoses();
+        if (keyframes.size() <= m_submap_start_kf)
+            return;
+
+        const std::size_t count = keyframes.size() - m_submap_start_kf;
+        const std::size_t end_kf = keyframes.size() - 1;
+        double travel_dist = 0.0;
+        for (std::size_t i = m_submap_start_kf + 1; i <= end_kf; ++i)
+            travel_dist += (keyframes[i].t_local - keyframes[i - 1].t_local).norm();
+
+        // Emit first submap quickly at 2 keyframes so coop_map_merger initializes & checks initial overlap promptly
+        const bool is_first_ready = (m_next_submap_id == 0 && count >= 2);
+        const bool is_full = (count >= m_submap_max_keyframes) || (count >= 2 && travel_dist >= m_submap_max_distance);
+        if (!is_first_ready && !is_full)
+            return;
+
+        const std::size_t anchor_kf = m_submap_start_kf;
+        const auto &anchor = keyframes[anchor_kf];
+
+        Eigen::Isometry3d anchor_global = Eigen::Isometry3d::Identity();
+        anchor_global.linear() = anchor.r_global;
+        anchor_global.translation() = anchor.t_global;
+        const Eigen::Isometry3d anchor_global_inv = anchor_global.inverse();
+
+        Eigen::Isometry3d anchor_local = Eigen::Isometry3d::Identity();
+        anchor_local.linear() = anchor.r_local;
+        anchor_local.translation() = anchor.t_local;
+
+        CloudType submap_cloud;
+        CloudType submap_ground;
+        for (std::size_t i = anchor_kf; i <= end_kf; ++i)
+        {
+            const auto &kf = keyframes[i];
+            Eigen::Isometry3d kf_global = Eigen::Isometry3d::Identity();
+            kf_global.linear() = kf.r_global;
+            kf_global.translation() = kf.t_global;
+            const Eigen::Isometry3d rel_in_submap = anchor_global_inv * kf_global;
+
+            CloudType tf_cloud;
+            pcl::transformPointCloud(*kf.body_cloud, tf_cloud, rel_in_submap.matrix().cast<float>().eval());
+            submap_cloud += tf_cloud;
+
+            if (m_ring_plane)
+            {
+                CloudType kf_ground_map;
+                m_ring_plane->appendGround(kf, kf_ground_map);
+                if (!kf_ground_map.empty())
+                {
+                    CloudType kf_ground_submap;
+                    pcl::transformPointCloud(kf_ground_map, kf_ground_submap, anchor_global_inv.matrix().cast<float>().eval());
+                    submap_ground += kf_ground_submap;
+                }
+            }
+        }
+
+        downsample(submap_cloud, m_submap_voxel_size);
+        downsample(submap_ground, m_submap_voxel_size);
+
+        Eigen::Vector3f bmin(std::numeric_limits<float>::max(),
+                             std::numeric_limits<float>::max(),
+                             std::numeric_limits<float>::max());
+        Eigen::Vector3f bmax(std::numeric_limits<float>::lowest(),
+                             std::numeric_limits<float>::lowest(),
+                             std::numeric_limits<float>::lowest());
+        for (const auto &pt : submap_cloud.points)
+        {
+            if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                continue;
+            bmin.x() = std::min(bmin.x(), pt.x);
+            bmin.y() = std::min(bmin.y(), pt.y);
+            bmin.z() = std::min(bmin.z(), pt.z);
+            bmax.x() = std::max(bmax.x(), pt.x);
+            bmax.y() = std::max(bmax.y(), pt.y);
+            bmax.z() = std::max(bmax.z(), pt.z);
+        }
+        if (submap_cloud.empty())
+        {
+            bmin.setZero();
+            bmax.setZero();
+        }
+
+        interface::msg::LocalSubmap msg;
+        msg.header.stamp = stamp;
+        msg.header.frame_id = m_node_config.map_frame;
+        msg.robot_id = m_robot_id;
+        msg.submap_id = m_next_submap_id;
+        msg.start_keyframe_idx = static_cast<std::uint32_t>(anchor_kf);
+        msg.end_keyframe_idx = static_cast<std::uint32_t>(end_kf);
+        msg.local_pose = tf2::toMsg(anchor_global);
+
+        Eigen::Isometry3d odom_delta = Eigen::Isometry3d::Identity();
+        if (m_has_prev_submap)
+            odom_delta = m_prev_submap_local.inverse() * anchor_local;
+        msg.odom_delta = tf2::toMsg(odom_delta);
+
+        // Check if local PGO recorded a new intra-robot loop closure targeting an earlier submap
+        msg.has_intra_loop = false;
+        msg.intra_loop_target_submap = 0;
+        msg.intra_loop_delta = tf2::toMsg(Eigen::Isometry3d::Identity());
+        const auto &loops = m_pgo->historyPairs();
+        if (loops.size() > m_emitted_loop_count)
+        {
+            for (std::size_t li = m_emitted_loop_count; li < loops.size(); ++li)
+            {
+                const std::size_t target_kf = loops[li].first;
+                auto it = m_kf_to_submap.find(target_kf);
+                if (it != m_kf_to_submap.end() && it->second < m_next_submap_id)
+                {
+                    const std::uint32_t target_submap = it->second;
+                    const std::size_t target_anchor_kf = m_submap_anchor_kfs[target_submap];
+                    Eigen::Isometry3d target_global = Eigen::Isometry3d::Identity();
+                    target_global.linear() = keyframes[target_anchor_kf].r_global;
+                    target_global.translation() = keyframes[target_anchor_kf].t_global;
+                    msg.has_intra_loop = true;
+                    msg.intra_loop_target_submap = target_submap;
+                    msg.intra_loop_delta = tf2::toMsg(target_global.inverse() * anchor_global);
+                }
+            }
+            m_emitted_loop_count = loops.size();
+        }
+
+        msg.bbox_min_local = {bmin.x(), bmin.y(), bmin.z()};
+        msg.bbox_max_local = {bmax.x(), bmax.y(), bmax.z()};
+
+        pcl::toROSMsg(submap_cloud, msg.cloud);
+        msg.cloud.header.stamp = stamp;
+        msg.cloud.header.frame_id = m_robot_id + "/submap_" + std::to_string(m_next_submap_id);
+        pcl::toROSMsg(submap_ground, msg.ground_cloud);
+        msg.ground_cloud.header.stamp = stamp;
+        msg.ground_cloud.header.frame_id = msg.cloud.header.frame_id;
+
+        m_submap_pub->publish(msg);
+
+        for (std::size_t i = anchor_kf; i <= end_kf; ++i)
+            m_kf_to_submap[i] = m_next_submap_id;
+        m_submap_anchor_kfs.push_back(anchor_kf);
+        m_prev_submap_local = anchor_local;
+        m_has_prev_submap = true;
+        ++m_next_submap_id;
+        m_submap_start_kf = end_kf + 1;
     }
 
     void publishMapPathLocked(const builtin_interfaces::msg::Time &stamp)
@@ -829,6 +1002,18 @@ private:
     rclcpp::JumpHandler::SharedPtr m_clock_jump;
     rclcpp::Service<SaveMapOptions>::SharedPtr m_save_options;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr m_loop_marker_pub;
+    rclcpp::Publisher<interface::msg::LocalSubmap>::SharedPtr m_submap_pub;
+    std::string m_robot_id;
+    std::size_t m_submap_max_keyframes = 8;
+    double m_submap_max_distance = 3.0;
+    float m_submap_voxel_size = 0.10f;
+    std::uint32_t m_next_submap_id = 0;
+    std::size_t m_submap_start_kf = 0;
+    std::size_t m_emitted_loop_count = 0;
+    std::unordered_map<std::size_t, std::uint32_t> m_kf_to_submap;
+    std::vector<std::size_t> m_submap_anchor_kfs;
+    Eigen::Isometry3d m_prev_submap_local = Eigen::Isometry3d::Identity();
+    bool m_has_prev_submap = false;
     rclcpp::Service<interface::srv::SaveMaps>::SharedPtr m_save_map_srv;
     message_filters::Subscriber<sensor_msgs::msg::PointCloud2> m_cloud_sub;
     message_filters::Subscriber<nav_msgs::msg::Odometry> m_odom_sub;
