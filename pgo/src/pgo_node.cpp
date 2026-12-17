@@ -614,8 +614,9 @@ public:
         for (std::size_t i = m_submap_start_kf + 1; i <= end_kf; ++i)
             travel_dist += (keyframes[i].t_local - keyframes[i - 1].t_local).norm();
 
-        // Emit first submap quickly at 2 keyframes so coop_map_merger initializes & checks initial overlap promptly
-        const bool is_first_ready = (m_next_submap_id == 0 && count >= 2);
+        // Emit first submap immediately at 1 keyframe so coop_map_merger & online exploration
+        // initialize from standstill without requiring manual teleop first.
+        const bool is_first_ready = (m_next_submap_id == 0 && count >= 1);
         const bool is_full = (count >= m_submap_max_keyframes) || (count >= 2 && travel_dist >= m_submap_max_distance);
         if (!is_first_ready && !is_full)
             return;

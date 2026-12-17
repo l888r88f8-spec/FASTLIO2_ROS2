@@ -5,14 +5,16 @@ coop_map_merger:
     anchor_robot: "diff_drive"
 
     # Known initial poses of each robot's {robot}/map_local origin in shared `map` frame [x, y, z, roll, pitch, yaw].
-    # Default corresponds to coop_eval_arena spawn (diff_drive at map origin; ackermann at (-2.30, +2.80, 0)).
+    # Default corresponds to coop_eval_arena spawn:
+    #   diff_drive: base z=0.1525, base->lidar=+0.3075, imu->lidar=+0.19 -> imu z_world = 0.270 m (anchor z=0)
+    #   ackermann : base z=0.2960, base->lidar=+0.3840, imu->lidar=+0.10 -> imu z_world = 0.580 m -> dz = +0.310 m
     initial_poses:
       diff_drive: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-      ackermann: [-2.30, 2.80, 0.0, 0.0, 0.0, 0.0]
+      ackermann: [-2.30, 2.80, 0.31, 0.0, 0.0, 0.0]
 
     # Soft prior for non-anchor robot so cross-robot ICP loop closures can freely refine relative pose
     non_anchor_prior_sigma_xy_m: 0.35
-    non_anchor_prior_sigma_z_m: 0.15
+    non_anchor_prior_sigma_z_m: 0.35
     non_anchor_prior_sigma_rot_rad: 0.08
 
     # Cross-robot overlap & coarse-to-fine ICP validation gates
