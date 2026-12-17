@@ -17,6 +17,7 @@ def generate_launch_description():
     lio_config = LaunchConfiguration('lio_config')
     pgo_config = LaunchConfiguration('pgo_config')
     use_sim_time = ParameterValue(LaunchConfiguration('use_sim'), value_type=bool)
+
     lidar_input_topic = PythonExpression([
         "'/", robot, "/lidar/points_injected' if '", enable_fault_injector,
         "' == 'true' else '/", robot, "/lidar/points'",
@@ -46,6 +47,7 @@ def generate_launch_description():
                     launch_arguments={
                         'robot': robot,
                         'use_sim': LaunchConfiguration('use_sim'),
+                        'global_frame': [robot, '/map_local'],
                     }.items(),
                 )
             )
@@ -80,7 +82,7 @@ def generate_launch_description():
             description='Route LiDAR input via /{robot}/lidar/points_injected for fault_injector.',
         ),
         Node(
-            package='fastlio2', executable='lio_node', namespace='fastlio2',
+            package='fastlio2', executable='lio_node', namespace=[robot, '/fastlio2'],
             output='screen',
             additional_env={
                 'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile,
@@ -90,6 +92,8 @@ def generate_launch_description():
             },
             parameters=[{
                 'config_path': ParameterValue(lio_config, value_type=str),
+                'world_frame': ParameterValue([robot, '/odom'], value_type=str),
+                'publish_tf': False,
                 'use_sim_time': use_sim_time,
             }],
             remappings=[
@@ -97,7 +101,7 @@ def generate_launch_description():
             ],
         ),
         Node(
-            package='pgo', executable='pgo_node', namespace='pgo',
+            package='pgo', executable='pgo_node', namespace=[robot, '/pgo'],
             output='screen',
             additional_env={
                 'FASTRTPS_DEFAULT_PROFILES_FILE': fastdds_profile,
@@ -106,10 +110,12 @@ def generate_launch_description():
             parameters=[{
                 'config_path': ParameterValue(pgo_config, value_type=str),
                 'lio_config_path': ParameterValue(lio_config, value_type=str),
+                'cloud_topic': ParameterValue(['/', robot, '/fastlio2/body_cloud'], value_type=str),
+                'odom_topic': ParameterValue(['/', robot, '/fastlio2/lio_odom'], value_type=str),
+                'map_frame': ParameterValue([robot, '/map_local'], value_type=str),
+                'local_frame': ParameterValue([robot, '/odom'], value_type=str),
                 'base_frame': ParameterValue(LaunchConfiguration('base_frame'), value_type=str),
                 'lidar_frame': ParameterValue(LaunchConfiguration('lidar_frame'), value_type=str),
-                'mapping_base_frame': ParameterValue([robot, '/mapping_base_link'], value_type=str),
-                'mapping_lidar_frame': ParameterValue([robot, '/mapping_lidar_link'], value_type=str),
                 'use_sim_time': use_sim_time,
             }],
         ),

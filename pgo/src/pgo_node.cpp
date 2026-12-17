@@ -72,8 +72,8 @@ void downsample(CloudType &cloud, double resolution)
 
 struct NodeConfig
 {
-    std::string cloud_topic = "/lio/body_cloud";
-    std::string odom_topic = "/lio/odom";
+    std::string cloud_topic = "lio/body_cloud";
+    std::string odom_topic = "lio/odom";
     std::string map_frame = "map";
     std::string local_frame = "lidar";
 };
@@ -96,14 +96,14 @@ public:
         rclcpp::QoS qos = rclcpp::QoS(30);
         m_cloud_sub.subscribe(this, m_node_config.cloud_topic, qos.get_rmw_qos_profile());
         m_odom_sub.subscribe(this, m_node_config.odom_topic, qos.get_rmw_qos_profile());
-        m_loop_marker_pub = this->create_publisher<visualization_msgs::msg::MarkerArray>("/pgo/loop_markers", 10000);
+        m_loop_marker_pub = this->create_publisher<visualization_msgs::msg::MarkerArray>("loop_markers", 10000);
         m_tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(*this);
         const rcl_jump_threshold_t rewind{false, {0}, {-1}};
         m_clock_jump = get_clock()->create_jump_callback(
             nullptr, [this](const rcl_time_jump_t &) {m_clock_rewound = true;}, rewind);
         configureSynchronizer();
         m_timer = this->create_wall_timer(50ms, std::bind(&PGONode::timerCB, this));
-        m_save_map_srv = this->create_service<interface::srv::SaveMaps>("/pgo/save_maps", std::bind(&PGONode::saveMapsCB, this, std::placeholders::_1, std::placeholders::_2));
+        m_save_map_srv = this->create_service<interface::srv::SaveMaps>("save_maps", std::bind(&PGONode::saveMapsCB, this, std::placeholders::_1, std::placeholders::_2));
         if (m_ring_plane)
         {
             m_global_preview_pub = create_publisher<sensor_msgs::msg::PointCloud2>("global_map", 1);
@@ -114,15 +114,13 @@ public:
             m_base_odom_pub = create_publisher<nav_msgs::msg::Odometry>("base_odom", 10);
             m_base_frame = declare_parameter<std::string>("base_frame", "");
             m_lidar_frame = declare_parameter<std::string>("lidar_frame", "");
-            m_mapping_base_frame = declare_parameter<std::string>("mapping_base_frame", "");
-            m_mapping_lidar_frame = declare_parameter<std::string>("mapping_lidar_frame", "");
-            if (!m_mapping_base_frame.empty())
+            if (!m_base_frame.empty() && !m_lidar_frame.empty())
             {
                 m_tf_buffer = std::make_unique<tf2_ros::Buffer>(get_clock());
                 m_tf_listener = std::make_unique<tf2_ros::TransformListener>(*m_tf_buffer);
             }
             m_save_options = create_service<SaveMapOptions>(
-                "/pgo/save_map_options", std::bind(&PGONode::saveWebMap, this, std::placeholders::_1, std::placeholders::_2));
+                "save_map_options", std::bind(&PGONode::saveWebMap, this, std::placeholders::_1, std::placeholders::_2));
         }
         m_opt_thread = std::thread(&PGONode::optWorkerLoop, this);
     }
@@ -187,6 +185,19 @@ public:
             m_ring_plane = std::make_unique<RingPlaneExport>(ring_plane, lio_config);
             m_node_config.local_frame = lio_config["world_frame"].as<std::string>();
         }
+
+        const auto cloud_topic_override = this->declare_parameter<std::string>("cloud_topic", "");
+        if (!cloud_topic_override.empty())
+            m_node_config.cloud_topic = cloud_topic_override;
+        const auto odom_topic_override = this->declare_parameter<std::string>("odom_topic", "");
+        if (!odom_topic_override.empty())
+            m_node_config.odom_topic = odom_topic_override;
+        const auto map_frame_override = this->declare_parameter<std::string>("map_frame", "");
+        if (!map_frame_override.empty())
+            m_node_config.map_frame = map_frame_override;
+        const auto local_frame_override = this->declare_parameter<std::string>("local_frame", "");
+        if (!local_frame_override.empty())
+            m_node_config.local_frame = local_frame_override;
 
         m_pgo_config.key_pose_delta_deg = config["key_pose_delta_deg"].as<double>();
         m_pgo_config.key_pose_delta_trans = config["key_pose_delta_trans"].as<double>();
@@ -500,6 +511,9 @@ public:
             return;
         const auto [offset_r, offset_t] = cachedOffset();
         const auto &pose = scan.pose;
+        Eigen::Isometry3d local_from_body = Eigen::Isometry3d::Identity();
+        local_from_body.linear() = pose.r;
+        local_from_body.translation() = pose.t;
         Eigen::Isometry3d map_from_body = Eigen::Isometry3d::Identity();
         map_from_body.linear() = offset_r * pose.r;
         map_from_body.translation() = offset_r * pose.t + offset_t;
@@ -508,7 +522,7 @@ public:
         message.header.stamp = stamp;
         message.child_frame_id = m_body_frame;
         message.pose.pose = tf2::toMsg(map_from_body);
-        publishMappingBase(message, map_from_body);
+        publishMappingBase(message, map_from_body, local_from_body);
         m_map_odom_pub->publish(message);
 
         if (m_registered_scan_pub->get_subscription_count() > 0)
@@ -520,7 +534,8 @@ public:
     }
 
     void publishMappingBase(const nav_msgs::msg::Odometry &body,
-                            const Eigen::Isometry3d &map_from_body)
+                            const Eigen::Isometry3d &map_from_body,
+                            const Eigen::Isometry3d &local_from_body)
     {
         if (!m_tf_buffer)
             return;
@@ -539,20 +554,21 @@ public:
             }
         }
 
-        const Eigen::Isometry3d map_from_base =
-            map_from_body * m_ring_plane->imuFromLidar() * m_base_from_lidar->inverse();
-        auto map_base = tf2::eigenToTransform(map_from_base);
-        map_base.header = body.header;
-        map_base.child_frame_id = m_mapping_base_frame;
-        auto base_lidar = tf2::eigenToTransform(*m_base_from_lidar);
-        base_lidar.header.stamp = body.header.stamp;
-        base_lidar.header.frame_id = m_mapping_base_frame;
-        base_lidar.child_frame_id = m_mapping_lidar_frame;
-        m_tf_broadcaster->sendTransform(
-            std::vector<geometry_msgs::msg::TransformStamped>{map_base, base_lidar});
+        const Eigen::Isometry3d body_to_base = m_ring_plane->imuFromLidar() * m_base_from_lidar->inverse();
+        const Eigen::Isometry3d map_from_base = map_from_body * body_to_base;
+        const Eigen::Isometry3d local_from_base = local_from_body * body_to_base;
+
+        // Single-parent TF chain:
+        //   {robot}/map_local -> {robot}/odom (local_frame) -> {robot}/base_link
+        // base_link -> lidar_link is owned exclusively by /tf_static.
+        auto local_base = tf2::eigenToTransform(local_from_base);
+        local_base.header.stamp = body.header.stamp;
+        local_base.header.frame_id = m_node_config.local_frame;
+        local_base.child_frame_id = m_base_frame;
+        m_tf_broadcaster->sendTransform(local_base);
 
         auto base = body;
-        base.child_frame_id = m_mapping_base_frame;
+        base.child_frame_id = m_base_frame;
         base.pose.pose = tf2::toMsg(map_from_base);
         m_base_odom_pub->publish(base);
     }
@@ -805,7 +821,7 @@ private:
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr m_map_odom_pub;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr m_base_odom_pub;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_registered_scan_pub;
-    std::string m_base_frame, m_lidar_frame, m_mapping_base_frame, m_mapping_lidar_frame;
+    std::string m_base_frame, m_lidar_frame;
     std::optional<Eigen::Isometry3d> m_base_from_lidar;
     std::unique_ptr<tf2_ros::Buffer> m_tf_buffer;
     std::unique_ptr<tf2_ros::TransformListener> m_tf_listener;

@@ -112,6 +112,12 @@ public:
         m_node_config.lidar_topic = config["lidar_topic"].as<std::string>();
         m_node_config.body_frame = config["body_frame"].as<std::string>();
         m_node_config.world_frame = config["world_frame"].as<std::string>();
+        const auto world_frame_override = this->declare_parameter<std::string>("world_frame", "");
+        if (!world_frame_override.empty())
+            m_node_config.world_frame = world_frame_override;
+        const auto body_frame_override = this->declare_parameter<std::string>("body_frame", "");
+        if (!body_frame_override.empty())
+            m_node_config.body_frame = body_frame_override;
         m_node_config.print_time_cost = config["print_time_cost"].as<bool>();
         if (config["lidar_type"].as<std::string>("hesai") != "hesai")
             throw std::invalid_argument("FAST-LIO2 requires lidar_type: hesai");

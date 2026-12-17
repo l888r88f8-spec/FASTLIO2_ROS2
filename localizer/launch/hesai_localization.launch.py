@@ -11,7 +11,6 @@ from launch_ros.substitutions import FindPackageShare
 
 def generate_launch_description():
     robot = LaunchConfiguration('robot')
-    use_namespace = LaunchConfiguration('use_namespace')
     enable_fault_injector = LaunchConfiguration('enable_fault_injector')
     lio_config = ParameterValue(LaunchConfiguration('lio_config'), value_type=str)
     use_sim_time = ParameterValue(LaunchConfiguration('use_sim'), value_type=bool)
@@ -27,35 +26,17 @@ def generate_launch_description():
             FindPackageShare('localizer'), 'config', 'cyclonedds.xml',
         ])],
     )
-    node_namespace = PythonExpression([
-        "'", robot, "/localization' if '", use_namespace, "' == 'true' else 'fastlio2_localization'",
-    ])
-    global_map_topic = PythonExpression([
-        "'global_map' if '", use_namespace, "' == 'true' else '/localization/global_map'",
-    ])
-    current_lidar_topic = PythonExpression([
-        "'current_lidar' if '", use_namespace, "' == 'true' else '/localization/current_lidar'",
-    ])
+    node_namespace = [robot, '/localization']
     odometry_topic = PythonExpression([
-        "('odometry_raw' if '", enable_fault_injector, "' == 'true' else 'odometry') if '",
-        use_namespace, "' == 'true' else '/localization/odometry'",
+        "'odometry_raw' if '", enable_fault_injector, "' == 'true' else 'odometry'",
     ])
     lidar_input_topic = PythonExpression([
         "'/", robot, "/lidar/points_injected' if '", enable_fault_injector,
         "' == 'true' else '/", robot, "/lidar/points'",
     ])
-    initial_pose_topic = PythonExpression([
-        "'/", robot, "/initialpose' if '", use_namespace, "' == 'true' else '/initialpose'",
-    ])
     return LaunchDescription([
         DeclareLaunchArgument('map_path', description='Path to GlobalMap.pcd'),
         DeclareLaunchArgument('robot', default_value='diff_drive', choices=['ackermann', 'diff_drive']),
-        DeclareLaunchArgument(
-            'use_namespace',
-            default_value='false',
-            choices=['false', 'true'],
-            description='Isolate localization nodes and topics under /{robot}/localization',
-        ),
         DeclareLaunchArgument(
             'enable_fault_injector',
             default_value='false',
@@ -107,13 +88,13 @@ def generate_launch_description():
                     'base_frame': ParameterValue(LaunchConfiguration('base_frame'), value_type=str),
                     'lidar_frame': ParameterValue(LaunchConfiguration('lidar_frame'), value_type=str),
                     'odom_frame': ParameterValue(LaunchConfiguration('odom_frame'), value_type=str),
-                    'initial_pose_topic': ParameterValue(initial_pose_topic, value_type=str),
+                    'initial_pose_topic': ParameterValue(['/', robot, '/initialpose'], value_type=str),
                     'use_sim_time': use_sim_time,
                 },
             ],
             remappings=[
-                ('global_map', global_map_topic),
-                ('current_lidar', current_lidar_topic),
+                ('global_map', 'global_map'),
+                ('current_lidar', 'current_lidar'),
                 ('odometry', odometry_topic),
             ],
         ),
