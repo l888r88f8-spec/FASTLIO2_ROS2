@@ -41,6 +41,15 @@ coop_map_merger:
     peer_body_mask_z_min_m: 0.06
     peer_body_mask_z_max_m: 1.20
     peer_body_mask_time_pad_sec: 0.8
+
+    # Multi-submap free-space consistency & neighborhood-gz obstacle filtering
+    # (removes transient low dynamic ghosts & dual-layer ground Z-drift outliers without enlarging mask radius)
+    dynamic_consistency_enabled: true
+    dynamic_consistency_cell_m: 0.25
+    dynamic_consistency_max_height_m: 1.05
+    obstacle_ground_p85_clearance_m: 0.12
+    obstacle_outlier_radius_m: 0.35
+    obstacle_outlier_min_neighbors: 3
     base_contact_heights:
       diff_drive: 0.1525
       ackermann: 0.296

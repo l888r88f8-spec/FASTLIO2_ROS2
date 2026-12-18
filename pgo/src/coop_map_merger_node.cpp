@@ -207,6 +207,36 @@ struct SubmapFillAnchor
     Eigen::Isometry3d global_pose = Eigen::Isometry3d::Identity();
 };
 
+struct CellKey2D
+{
+    std::int32_t ix = 0;
+    std::int32_t iy = 0;
+    bool operator==(const CellKey2D &o) const { return ix == o.ix && iy == o.iy; }
+};
+
+struct CellKey2DHash
+{
+    std::size_t operator()(const CellKey2D &k) const noexcept
+    {
+        const std::uint64_t a = static_cast<std::uint32_t>(k.ix);
+        const std::uint64_t b = static_cast<std::uint32_t>(k.iy);
+        return std::hash<std::uint64_t>{}((a << 32) ^ b);
+    }
+};
+
+struct LayerConsistencyStat
+{
+    float gz = 0.0f;
+    int obs_submaps = 0;
+    int ground_only_submaps = 0;
+};
+
+struct TransformedSubmapClouds
+{
+    CloudType global_cloud;
+    CloudType ground_cloud;
+};
+
 struct LoopEdgeRecord
 {
     std::string robot_a;
@@ -250,6 +280,13 @@ public:
         m_peer_mask_z_min = static_cast<float>(declare_parameter<double>("peer_body_mask_z_min_m", 0.06));
         m_peer_mask_z_max = static_cast<float>(declare_parameter<double>("peer_body_mask_z_max_m", 1.20));
         m_peer_mask_time_pad = std::max(0.1, declare_parameter<double>("peer_body_mask_time_pad_sec", 0.8));
+
+        m_dynamic_consistency_enabled = declare_parameter<bool>("dynamic_consistency_enabled", true);
+        m_dynamic_consistency_cell = static_cast<float>(std::max(0.10, declare_parameter<double>("dynamic_consistency_cell_m", 0.25)));
+        m_dynamic_consistency_max_h = static_cast<float>(std::max(0.30, declare_parameter<double>("dynamic_consistency_max_height_m", 1.05)));
+        m_obstacle_p85_clearance = static_cast<float>(std::max(0.05, declare_parameter<double>("obstacle_ground_p85_clearance_m", 0.12)));
+        m_obstacle_outlier_radius = static_cast<float>(std::max(0.0, declare_parameter<double>("obstacle_outlier_radius_m", 0.35)));
+        m_obstacle_outlier_min_neighbors = static_cast<int>(std::max<std::int64_t>(0, declare_parameter<std::int64_t>("obstacle_outlier_min_neighbors", 3)));
 
         m_blind_spot_fill_enabled = declare_parameter<bool>("blind_spot_fill_enabled", true);
         m_blind_spot_fill_step = static_cast<float>(std::max(0.10, declare_parameter<double>("blind_spot_fill_step_m", 0.18)));
@@ -753,10 +790,10 @@ private:
             odom_snapshot = m_odom_history;
         }
 
-        auto collectPeerMasks = [&](const std::string &src_robot,
-                                    double t_start,
-                                    double t_end,
-                                    std::uint32_t submap_id) -> std::vector<PeerMaskCylinder> {
+        auto collectPeerMasksLocked = [&](const std::string &src_robot,
+                                          double t_start,
+                                          double t_end,
+                                          std::uint32_t submap_id) -> std::vector<PeerMaskCylinder> {
             std::vector<PeerMaskCylinder> masks;
             if (!m_peer_mask_enabled)
                 return masks;
@@ -769,10 +806,41 @@ private:
                 auto tf_it = latest_tfs.find(peer);
                 if (tf_it == latest_tfs.end())
                     continue;
-                const Eigen::Isometry3d &T_map_local = tf_it->second;
+                const auto peer_rmap_it = m_submaps.find(peer);
                 const float contact_h = static_cast<float>(
                     m_base_contact_height.count(peer) ? m_base_contact_height.at(peer) : 0.20);
-                auto addPose = [&](const Eigen::Vector3d &p_local) {
+
+                // Resolve T_{map <- map_local} using the peer submap closest in time to `stamp_sec`,
+                // so loop closures do not shift historical peer mask cylinders off the actual chassis.
+                auto resolvePeerMapFromLocal = [&](double stamp_sec) -> Eigen::Isometry3d {
+                    if (peer_rmap_it != m_submaps.end() && !peer_rmap_it->second.empty())
+                    {
+                        const StoredSubmap *best_sm = nullptr;
+                        double best_dt = std::numeric_limits<double>::max();
+                        for (const auto &[psid, psm] : peer_rmap_it->second)
+                        {
+                            (void)psid;
+                            double dt = 0.0;
+                            if (stamp_sec < psm.start_stamp_sec)
+                                dt = psm.start_stamp_sec - stamp_sec;
+                            else if (stamp_sec > psm.end_stamp_sec)
+                                dt = stamp_sec - psm.end_stamp_sec;
+                            if (dt < best_dt)
+                            {
+                                best_dt = dt;
+                                best_sm = &psm;
+                                if (dt == 0.0)
+                                    break;
+                            }
+                        }
+                        if (best_sm)
+                            return best_sm->global_pose * best_sm->local_pose.inverse();
+                    }
+                    return tf_it->second;
+                };
+
+                auto addPose = [&](const Eigen::Vector3d &p_local, double stamp_sec) {
+                    const Eigen::Isometry3d T_map_local = resolvePeerMapFromLocal(stamp_sec);
                     const Eigen::Vector3d p_map = T_map_local * p_local;
                     const float ground_z = static_cast<float>(p_map.z()) - contact_h;
                     for (const auto &existing : masks)
@@ -800,7 +868,7 @@ private:
                     {
                         if (s.stamp_sec >= win_lo && s.stamp_sec <= win_hi)
                         {
-                            addPose(s.pos_local);
+                            addPose(s.pos_local, s.stamp_sec);
                             added_any = true;
                         }
                         const double dt = std::fabs(s.stamp_sec - t_end);
@@ -812,7 +880,7 @@ private:
                     }
                     if (!added_any && nearest && nearest_dt <= 10.0)
                     {
-                        addPose(nearest->pos_local);
+                        addPose(nearest->pos_local, nearest->stamp_sec);
                         added_any = true;
                     }
                 }
@@ -821,7 +889,7 @@ private:
                 {
                     // Initial base_link z in map_local is approximately -(imu_height - base_contact_height)
                     const double init_z_local = (peer == "ackermann") ? -0.284 : -0.1175;
-                    addPose(Eigen::Vector3d(0.0, 0.0, init_z_local));
+                    addPose(Eigen::Vector3d(0.0, 0.0, init_z_local), t_end);
                 }
             }
             return masks;
@@ -830,6 +898,7 @@ private:
         const float mask_r2 = m_peer_mask_radius * m_peer_mask_radius;
         std::size_t masked_peer_pts = 0;
         std::vector<SubmapFillAnchor> fill_anchors;
+        std::vector<TransformedSubmapClouds> submap_clouds;
 
         {
             std::lock_guard<std::mutex> lock(m_graph_mutex);
@@ -843,18 +912,22 @@ private:
                     if (m_blind_spot_fill_enabled)
                         fill_anchors.push_back(SubmapFillAnchor{robot, sm.global_pose});
                     const Eigen::Matrix4f M = sm.global_pose.matrix().cast<float>();
+                    TransformedSubmapClouds sm_tf;
                     if (sm.cloud && !sm.cloud->empty())
                     {
                         CloudType tf_c;
                         pcl::transformPointCloud(*sm.cloud, tf_c, M);
-                        const auto masks = collectPeerMasks(robot, sm.start_stamp_sec, sm.end_stamp_sec, sid);
+                        const auto masks = collectPeerMasksLocked(robot, sm.start_stamp_sec, sm.end_stamp_sec, sid);
                         if (masks.empty())
                         {
                             merged_global += tf_c;
+                            if (m_dynamic_consistency_enabled)
+                                sm_tf.global_cloud = std::move(tf_c);
                         }
                         else
                         {
-                            merged_global.points.reserve(merged_global.points.size() + tf_c.points.size());
+                            CloudType filtered_c;
+                            filtered_c.points.reserve(tf_c.points.size());
                             for (const auto &pt : tf_c.points)
                             {
                                 bool masked = false;
@@ -873,11 +946,14 @@ private:
                                     }
                                 }
                                 if (!masked)
-                                    merged_global.points.push_back(pt);
+                                    filtered_c.points.push_back(pt);
                             }
-                            merged_global.width = static_cast<std::uint32_t>(merged_global.points.size());
-                            merged_global.height = 1;
-                            merged_global.is_dense = true;
+                            filtered_c.width = static_cast<std::uint32_t>(filtered_c.points.size());
+                            filtered_c.height = 1;
+                            filtered_c.is_dense = true;
+                            merged_global += filtered_c;
+                            if (m_dynamic_consistency_enabled)
+                                sm_tf.global_cloud = std::move(filtered_c);
                         }
                     }
                     if (sm.ground_cloud && !sm.ground_cloud->empty())
@@ -885,6 +961,13 @@ private:
                         CloudType tf_g;
                         pcl::transformPointCloud(*sm.ground_cloud, tf_g, M);
                         merged_ground += tf_g;
+                        if (m_dynamic_consistency_enabled)
+                            sm_tf.ground_cloud = std::move(tf_g);
+                    }
+                    if (m_dynamic_consistency_enabled &&
+                        (!sm_tf.global_cloud.empty() || !sm_tf.ground_cloud.empty()))
+                    {
+                        submap_clouds.push_back(std::move(sm_tf));
                     }
                 }
             }
@@ -900,6 +983,14 @@ private:
         voxelDownsample(merged_global, m_map_voxel_size);
         voxelDownsample(merged_ground, m_ground_voxel_size);
 
+        // Keep measured-only ground before blind-spot fill for multi-submap free-space consistency
+        // so synthetic ground points never act as free-space counter-evidence against real obstacles.
+        std::unordered_map<CellKey2D, std::vector<LayerConsistencyStat>, CellKey2DHash> cell_consistency;
+        if (m_dynamic_consistency_enabled && submap_clouds.size() >= 2 && !merged_ground.empty())
+        {
+            cell_consistency = buildSubmapConsistencyStats(submap_clouds, merged_ground);
+        }
+
         if (m_blind_spot_fill_enabled && !fill_anchors.empty() && !merged_ground.empty())
         {
             const std::size_t filled_pts = appendBlindSpotFillGround(fill_anchors, merged_global, merged_ground);
@@ -911,47 +1002,10 @@ private:
             }
         }
 
-        // Derive non-ground obstacle cloud from rigid global & ground clouds
-        CloudType merged_obstacles;
-        if (!merged_global.empty())
-        {
-            if (!merged_ground.empty())
-            {
-                pcl::PointCloud<pcl::PointXY>::Ptr gnd_2d(new pcl::PointCloud<pcl::PointXY>);
-                gnd_2d->reserve(merged_ground.size());
-                for (const auto &pt : merged_ground.points)
-                    gnd_2d->push_back(pcl::PointXY{pt.x, pt.y});
-                pcl::KdTreeFLANN<pcl::PointXY> gnd_kd;
-                gnd_kd.setInputCloud(gnd_2d);
-                std::vector<int> idx(1);
-                std::vector<float> sq_d(1);
-                merged_obstacles.reserve(merged_global.size() / 2);
-                for (const auto &pt : merged_global.points)
-                {
-                    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
-                        continue;
-                    pcl::PointXY q{pt.x, pt.y};
-                    if (gnd_kd.nearestKSearch(q, 1, idx, sq_d) > 0 && sq_d[0] <= 0.35f * 0.35f)
-                    {
-                        const float gz = merged_ground.points[idx[0]].z;
-                        if (pt.z - gz > static_cast<float>(m_obstacle_ground_clearance))
-                            merged_obstacles.push_back(pt);
-                    }
-                    else if (pt.z > static_cast<float>(m_obstacle_ground_clearance))
-                    {
-                        merged_obstacles.push_back(pt);
-                    }
-                }
-            }
-            else
-            {
-                for (const auto &pt : merged_global.points)
-                {
-                    if (std::isfinite(pt.z) && pt.z > static_cast<float>(m_obstacle_ground_clearance))
-                        merged_obstacles.push_back(pt);
-                }
-            }
-        }
+        // Derive non-ground obstacle cloud using neighborhood same-layer gz (median + p85)
+        // plus multi-submap free-space consistency and isolated low-outlier filtering.
+        CloudType merged_obstacles = extractFilteredObstacles(
+            merged_global, merged_ground, cell_consistency);
 
         const double rebuild_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -971,6 +1025,317 @@ private:
         std_msgs::msg::String st;
         st.data = status_json;
         m_status_pub->publish(st);
+    }
+
+    static bool queryNeighborhoodGroundZ(
+        const pcl::KdTreeFLANN<pcl::PointXY> &gnd_kd,
+        const CloudType &ground_cloud,
+        const PointType &pt,
+        float search_radius,
+        std::vector<int> &idx,
+        std::vector<float> &sq_d,
+        std::vector<float> &zs,
+        float &gz_med,
+        float &gz_p85)
+    {
+        idx.clear();
+        sq_d.clear();
+        if (gnd_kd.radiusSearch(pcl::PointXY{pt.x, pt.y}, search_radius, idx, sq_d) <= 0)
+            return false;
+
+        // Pick the closest same-layer ground elevation below (or slightly above) `pt.z`,
+        // so upper-floor ground never contaminates lower-floor obstacles on ramps/multi-story maps.
+        float ref_gz = 0.0f;
+        float best_score = std::numeric_limits<float>::max();
+        bool found_ref = false;
+        for (std::size_t i = 0; i < idx.size(); ++i)
+        {
+            const float gz = ground_cloud.points[idx[i]].z;
+            if (!std::isfinite(gz))
+                continue;
+            const float dz = pt.z - gz;
+            if (dz < -0.50f || dz > 3.50f)
+                continue;
+            const float score = std::fabs(dz) + 0.5f * std::sqrt(sq_d[i]);
+            if (score < best_score)
+            {
+                best_score = score;
+                ref_gz = gz;
+                found_ref = true;
+            }
+        }
+        if (!found_ref)
+            return false;
+
+        zs.clear();
+        for (int gi : idx)
+        {
+            const float gz = ground_cloud.points[gi].z;
+            if (std::isfinite(gz) && std::fabs(gz - ref_gz) <= 0.55f)
+                zs.push_back(gz);
+        }
+        if (zs.empty())
+            return false;
+
+        std::sort(zs.begin(), zs.end());
+        gz_med = zs[zs.size() / 2];
+        const std::size_t p85_idx = std::min(zs.size() - 1, (zs.size() * 85) / 100);
+        gz_p85 = zs[p85_idx];
+        return true;
+    }
+
+    CellKey2D toConsistencyCell(float x, float y) const
+    {
+        return CellKey2D{
+            static_cast<std::int32_t>(std::floor(x / m_dynamic_consistency_cell)),
+            static_cast<std::int32_t>(std::floor(y / m_dynamic_consistency_cell))};
+    }
+
+    static LayerConsistencyStat &findOrCreateLayerStat(
+        std::vector<LayerConsistencyStat> &layers, float gz)
+    {
+        for (auto &st : layers)
+        {
+            if (std::fabs(st.gz - gz) <= 0.65f)
+                return st;
+        }
+        layers.push_back(LayerConsistencyStat{gz, 0, 0});
+        return layers.back();
+    }
+
+    std::unordered_map<CellKey2D, std::vector<LayerConsistencyStat>, CellKey2DHash>
+    buildSubmapConsistencyStats(
+        const std::vector<TransformedSubmapClouds> &submap_clouds,
+        const CloudType &measured_ground) const
+    {
+        std::unordered_map<CellKey2D, std::vector<LayerConsistencyStat>, CellKey2DHash> stats;
+        if (measured_ground.empty())
+            return stats;
+
+        pcl::PointCloud<pcl::PointXY>::Ptr gnd_2d(new pcl::PointCloud<pcl::PointXY>);
+        gnd_2d->reserve(measured_ground.size());
+        for (const auto &pt : measured_ground.points)
+            gnd_2d->push_back(pcl::PointXY{pt.x, pt.y});
+        pcl::KdTreeFLANN<pcl::PointXY> gnd_kd;
+        gnd_kd.setInputCloud(gnd_2d);
+
+        const float clearance = static_cast<float>(m_obstacle_ground_clearance);
+        const float p85_clearance = m_obstacle_p85_clearance;
+        const float max_h = m_dynamic_consistency_max_h;
+
+        std::vector<int> idx;
+        std::vector<float> sq_d;
+        std::vector<float> zs;
+
+        for (const auto &sm : submap_clouds)
+        {
+            std::unordered_map<CellKey2D, std::vector<float>, CellKey2DHash> sm_ground_layers;
+            for (const auto &pt : sm.ground_cloud.points)
+            {
+                if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                    continue;
+                auto &vec = sm_ground_layers[toConsistencyCell(pt.x, pt.y)];
+                bool found = false;
+                for (float z0 : vec)
+                {
+                    if (std::fabs(z0 - pt.z) <= 0.65f)
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                    vec.push_back(pt.z);
+            }
+
+            std::unordered_map<CellKey2D, std::vector<float>, CellKey2DHash> sm_obs_layers;
+            for (const auto &pt : sm.global_cloud.points)
+            {
+                if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                    continue;
+                float gz_med = 0.0f, gz_p85 = 0.0f;
+                if (!queryNeighborhoodGroundZ(gnd_kd, measured_ground, pt, 0.35f, idx, sq_d, zs, gz_med, gz_p85))
+                    continue;
+                const float h_med = pt.z - gz_med;
+                const float h_p85 = pt.z - gz_p85;
+                if (h_med > clearance && h_p85 > p85_clearance && h_med <= max_h)
+                {
+                    auto &vec = sm_obs_layers[toConsistencyCell(pt.x, pt.y)];
+                    bool found = false;
+                    for (float z0 : vec)
+                    {
+                        if (std::fabs(z0 - gz_med) <= 0.65f)
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found)
+                        vec.push_back(gz_med);
+                }
+            }
+
+            for (const auto &[cell, z_list] : sm_obs_layers)
+            {
+                auto &layers = stats[cell];
+                for (float gz : z_list)
+                    ++findOrCreateLayerStat(layers, gz).obs_submaps;
+            }
+            for (const auto &[cell, z_list] : sm_ground_layers)
+            {
+                auto &layers = stats[cell];
+                for (float gz : z_list)
+                {
+                    // Only count as open free-space ground if no same-layer obstacle exists
+                    // in this cell or its 3x3 boundary neighborhood (prevents wall/curb boundary
+                    // points shifted a few mm across a cell edge from generating false counter-evidence).
+                    bool has_obs_nearby = false;
+                    for (int dx = -1; dx <= 1 && !has_obs_nearby; ++dx)
+                    {
+                        for (int dy = -1; dy <= 1 && !has_obs_nearby; ++dy)
+                        {
+                            auto obs_it = sm_obs_layers.find(CellKey2D{cell.ix + dx, cell.iy + dy});
+                            if (obs_it == sm_obs_layers.end())
+                                continue;
+                            for (float oz : obs_it->second)
+                            {
+                                if (std::fabs(oz - gz) <= 0.65f)
+                                {
+                                    has_obs_nearby = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!has_obs_nearby)
+                        ++findOrCreateLayerStat(layers, gz).ground_only_submaps;
+                }
+            }
+        }
+        return stats;
+    }
+
+    CloudType extractFilteredObstacles(
+        const CloudType &merged_global,
+        const CloudType &merged_ground,
+        const std::unordered_map<CellKey2D, std::vector<LayerConsistencyStat>, CellKey2DHash> &cell_consistency) const
+    {
+        CloudType raw_obstacles;
+        std::vector<uint8_t> is_low_obstacle;
+        if (merged_global.empty())
+            return raw_obstacles;
+
+        const float clearance = static_cast<float>(m_obstacle_ground_clearance);
+        const float p85_clearance = m_obstacle_p85_clearance;
+        const float max_h = m_dynamic_consistency_max_h;
+
+        if (!merged_ground.empty())
+        {
+            pcl::PointCloud<pcl::PointXY>::Ptr gnd_2d(new pcl::PointCloud<pcl::PointXY>);
+            gnd_2d->reserve(merged_ground.size());
+            for (const auto &pt : merged_ground.points)
+                gnd_2d->push_back(pcl::PointXY{pt.x, pt.y});
+            pcl::KdTreeFLANN<pcl::PointXY> gnd_kd;
+            gnd_kd.setInputCloud(gnd_2d);
+
+            std::vector<int> idx;
+            std::vector<float> sq_d;
+            std::vector<float> zs;
+            raw_obstacles.reserve(merged_global.size() / 2);
+            is_low_obstacle.reserve(merged_global.size() / 2);
+
+            std::size_t dynamic_removed = 0;
+            for (const auto &pt : merged_global.points)
+            {
+                if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                    continue;
+                float gz_med = 0.0f, gz_p85 = 0.0f;
+                if (queryNeighborhoodGroundZ(gnd_kd, merged_ground, pt, 0.35f, idx, sq_d, zs, gz_med, gz_p85))
+                {
+                    const float h_med = pt.z - gz_med;
+                    const float h_p85 = pt.z - gz_p85;
+                    if (h_med <= clearance || h_p85 <= p85_clearance)
+                        continue;
+
+                    const bool low = (h_med <= max_h);
+                    if (low && m_dynamic_consistency_enabled && !cell_consistency.empty())
+                    {
+                        const auto cell = toConsistencyCell(pt.x, pt.y);
+                        auto it = cell_consistency.find(cell);
+                        if (it != cell_consistency.end())
+                        {
+                            for (const auto &st : it->second)
+                            {
+                                if (std::fabs(st.gz - gz_med) <= 0.65f)
+                                {
+                                    if (st.obs_submaps <= 1 && st.ground_only_submaps >= 1)
+                                    {
+                                        ++dynamic_removed;
+                                        goto skip_point;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    raw_obstacles.push_back(pt);
+                    is_low_obstacle.push_back(low ? 1u : 0u);
+                }
+                else if (pt.z > clearance)
+                {
+                    raw_obstacles.push_back(pt);
+                    is_low_obstacle.push_back(0u);
+                }
+            skip_point:;
+            }
+            if (dynamic_removed > 0)
+            {
+                RCLCPP_DEBUG(get_logger(), "Multi-submap free-space consistency removed %zu transient low obstacle points",
+                             dynamic_removed);
+            }
+        }
+        else
+        {
+            for (const auto &pt : merged_global.points)
+            {
+                if (std::isfinite(pt.z) && pt.z > clearance)
+                {
+                    raw_obstacles.push_back(pt);
+                    is_low_obstacle.push_back(0u);
+                }
+            }
+        }
+
+        // Remove isolated low-height outlier points (< min_neighbors within outlier_radius),
+        // preserving all tall structures and dense low obstacles/curbs.
+        if (m_obstacle_outlier_radius <= 0.01f || m_obstacle_outlier_min_neighbors <= 1 ||
+            raw_obstacles.empty())
+        {
+            return raw_obstacles;
+        }
+
+        CloudType::Ptr obs_ptr(new CloudType(raw_obstacles));
+        pcl::KdTreeFLANN<PointType> obs_kd;
+        obs_kd.setInputCloud(obs_ptr);
+        std::vector<int> o_idx;
+        std::vector<float> o_sq_d;
+        CloudType filtered;
+        filtered.reserve(raw_obstacles.size());
+        for (std::size_t i = 0; i < raw_obstacles.size(); ++i)
+        {
+            if (!is_low_obstacle[i])
+            {
+                filtered.push_back(raw_obstacles.points[i]);
+                continue;
+            }
+            o_idx.clear();
+            o_sq_d.clear();
+            const int cnt = obs_kd.radiusSearch(
+                raw_obstacles.points[i], m_obstacle_outlier_radius, o_idx, o_sq_d);
+            if (cnt >= m_obstacle_outlier_min_neighbors)
+                filtered.push_back(raw_obstacles.points[i]);
+        }
+        return filtered;
     }
 
     std::size_t appendBlindSpotFillGround(
@@ -1368,6 +1733,13 @@ private:
     float m_peer_mask_z_max = 1.20f;
     double m_peer_mask_time_pad = 0.8;
     std::unordered_map<std::string, double> m_base_contact_height;
+
+    bool m_dynamic_consistency_enabled = true;
+    float m_dynamic_consistency_cell = 0.25f;
+    float m_dynamic_consistency_max_h = 1.05f;
+    float m_obstacle_p85_clearance = 0.12f;
+    float m_obstacle_outlier_radius = 0.35f;
+    int m_obstacle_outlier_min_neighbors = 3;
 
     bool m_blind_spot_fill_enabled = true;
     float m_blind_spot_fill_step = 0.18f;
