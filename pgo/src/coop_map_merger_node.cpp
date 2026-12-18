@@ -224,6 +224,33 @@ struct CellKey2DHash
     }
 };
 
+struct CellKey3D
+{
+    std::int32_t ix = 0;
+    std::int32_t iy = 0;
+    std::int32_t iz = 0;
+    bool operator==(const CellKey3D &o) const { return ix == o.ix && iy == o.iy && iz == o.iz; }
+};
+
+struct CellKey3DHash
+{
+    std::size_t operator()(const CellKey3D &k) const noexcept
+    {
+        std::size_t h = static_cast<std::uint32_t>(k.ix);
+        h = h * 0x9e3779b97f4a7c15ULL + static_cast<std::uint32_t>(k.iy);
+        h = h * 0x9e3779b97f4a7c15ULL + static_cast<std::uint32_t>(k.iz);
+        return h ^ (h >> 30);
+    }
+};
+
+struct GroundLayerStats
+{
+    float gz_med = 0.0f;
+    float gz_p85 = 0.0f;
+};
+
+using GroundHashGrid = std::unordered_map<CellKey2D, std::vector<GroundLayerStats>, CellKey2DHash>;
+
 struct LayerConsistencyStat
 {
     float gz = 0.0f;
@@ -983,12 +1010,19 @@ private:
         voxelDownsample(merged_global, m_map_voxel_size);
         voxelDownsample(merged_ground, m_ground_voxel_size);
 
+        // Precompute O(1) neighborhood same-layer ground elevation (median + p85) per 0.25m cell.
         // Keep measured-only ground before blind-spot fill for multi-submap free-space consistency
         // so synthetic ground points never act as free-space counter-evidence against real obstacles.
-        std::unordered_map<CellKey2D, std::vector<LayerConsistencyStat>, CellKey2DHash> cell_consistency;
-        if (m_dynamic_consistency_enabled && submap_clouds.size() >= 2 && !merged_ground.empty())
+        GroundHashGrid ground_grid;
+        if (!merged_ground.empty())
         {
-            cell_consistency = buildSubmapConsistencyStats(submap_clouds, merged_ground);
+            ground_grid = buildGroundHashGrid(merged_ground, m_dynamic_consistency_cell);
+        }
+
+        std::unordered_map<CellKey2D, std::vector<LayerConsistencyStat>, CellKey2DHash> cell_consistency;
+        if (m_dynamic_consistency_enabled && submap_clouds.size() >= 2 && !ground_grid.empty())
+        {
+            cell_consistency = buildSubmapConsistencyStats(submap_clouds, ground_grid);
         }
 
         if (m_blind_spot_fill_enabled && !fill_anchors.empty() && !merged_ground.empty())
@@ -997,6 +1031,7 @@ private:
             if (filled_pts > 0)
             {
                 voxelDownsample(merged_ground, m_ground_voxel_size);
+                ground_grid = buildGroundHashGrid(merged_ground, m_dynamic_consistency_cell);
                 RCLCPP_DEBUG(get_logger(), "Blind-spot fill added %zu synthetic ground points across %zu submap anchors",
                              filled_pts, fill_anchors.size());
             }
@@ -1005,7 +1040,7 @@ private:
         // Derive non-ground obstacle cloud using neighborhood same-layer gz (median + p85)
         // plus multi-submap free-space consistency and isolated low-outlier filtering.
         CloudType merged_obstacles = extractFilteredObstacles(
-            merged_global, merged_ground, cell_consistency);
+            merged_global, ground_grid, cell_consistency);
 
         const double rebuild_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1027,61 +1062,117 @@ private:
         m_status_pub->publish(st);
     }
 
-    static bool queryNeighborhoodGroundZ(
-        const pcl::KdTreeFLANN<pcl::PointXY> &gnd_kd,
+    static GroundHashGrid buildGroundHashGrid(
         const CloudType &ground_cloud,
+        float cell_size)
+    {
+        GroundHashGrid grid;
+        if (ground_cloud.empty() || cell_size <= 1e-4f)
+            return grid;
+
+        const float inv_cell = 1.0f / cell_size;
+        std::unordered_map<CellKey2D, std::vector<float>, CellKey2DHash> raw_buckets;
+        raw_buckets.reserve(ground_cloud.size() / 4 + 64);
+        for (const auto &pt : ground_cloud.points)
+        {
+            if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                continue;
+            const CellKey2D key{
+                static_cast<std::int32_t>(std::floor(pt.x * inv_cell)),
+                static_cast<std::int32_t>(std::floor(pt.y * inv_cell))};
+            raw_buckets[key].push_back(pt.z);
+        }
+
+        grid.reserve(raw_buckets.size());
+        std::vector<float> zs;
+        zs.reserve(64);
+
+        for (const auto &[cell, own_zs] : raw_buckets)
+        {
+            (void)own_zs;
+            zs.clear();
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                for (int dy = -1; dy <= 1; ++dy)
+                {
+                    auto it = raw_buckets.find(CellKey2D{cell.ix + dx, cell.iy + dy});
+                    if (it != raw_buckets.end())
+                        zs.insert(zs.end(), it->second.begin(), it->second.end());
+                }
+            }
+            if (zs.empty())
+                continue;
+
+            std::sort(zs.begin(), zs.end());
+            auto &layers = grid[cell];
+            std::size_t start = 0;
+            while (start < zs.size())
+            {
+                std::size_t end = start + 1;
+                while (end < zs.size() && (zs[end] - zs[end - 1]) <= 0.55f)
+                    ++end;
+                const std::size_t len = end - start;
+                const float gz_med = zs[start + len / 2];
+                const float gz_p85 = zs[start + std::min(len - 1, (len * 85) / 100)];
+                layers.push_back(GroundLayerStats{gz_med, gz_p85});
+                start = end;
+            }
+        }
+        return grid;
+    }
+
+    static bool queryGroundHashGrid(
+        const GroundHashGrid &grid,
+        float inv_cell,
         const PointType &pt,
-        float search_radius,
-        std::vector<int> &idx,
-        std::vector<float> &sq_d,
-        std::vector<float> &zs,
         float &gz_med,
         float &gz_p85)
     {
-        idx.clear();
-        sq_d.clear();
-        if (gnd_kd.radiusSearch(pcl::PointXY{pt.x, pt.y}, search_radius, idx, sq_d) <= 0)
-            return false;
+        const CellKey2D cell{
+            static_cast<std::int32_t>(std::floor(pt.x * inv_cell)),
+            static_cast<std::int32_t>(std::floor(pt.y * inv_cell))};
 
-        // Pick the closest same-layer ground elevation below (or slightly above) `pt.z`,
-        // so upper-floor ground never contaminates lower-floor obstacles on ramps/multi-story maps.
-        float ref_gz = 0.0f;
         float best_score = std::numeric_limits<float>::max();
-        bool found_ref = false;
-        for (std::size_t i = 0; i < idx.size(); ++i)
-        {
-            const float gz = ground_cloud.points[idx[i]].z;
-            if (!std::isfinite(gz))
-                continue;
-            const float dz = pt.z - gz;
-            if (dz < -0.50f || dz > 3.50f)
-                continue;
-            const float score = std::fabs(dz) + 0.5f * std::sqrt(sq_d[i]);
-            if (score < best_score)
+        bool found = false;
+
+        auto evalLayers = [&](const std::vector<GroundLayerStats> &layers, float xy_pen) {
+            for (const auto &st : layers)
             {
-                best_score = score;
-                ref_gz = gz;
-                found_ref = true;
+                const float dz = pt.z - st.gz_med;
+                if (dz < -0.50f || dz > 3.50f)
+                    continue;
+                const float score = std::fabs(dz) + xy_pen;
+                if (score < best_score)
+                {
+                    best_score = score;
+                    gz_med = st.gz_med;
+                    gz_p85 = st.gz_p85;
+                    found = true;
+                }
+            }
+        };
+
+        auto center_it = grid.find(cell);
+        if (center_it != grid.end())
+        {
+            evalLayers(center_it->second, 0.0f);
+            if (found)
+                return true;
+        }
+
+        // Fringe fallback: obstacle point up to ~1 cell outside measured ground boundary
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                if (dx == 0 && dy == 0)
+                    continue;
+                auto it = grid.find(CellKey2D{cell.ix + dx, cell.iy + dy});
+                if (it != grid.end())
+                    evalLayers(it->second, 0.15f);
             }
         }
-        if (!found_ref)
-            return false;
-
-        zs.clear();
-        for (int gi : idx)
-        {
-            const float gz = ground_cloud.points[gi].z;
-            if (std::isfinite(gz) && std::fabs(gz - ref_gz) <= 0.55f)
-                zs.push_back(gz);
-        }
-        if (zs.empty())
-            return false;
-
-        std::sort(zs.begin(), zs.end());
-        gz_med = zs[zs.size() / 2];
-        const std::size_t p85_idx = std::min(zs.size() - 1, (zs.size() * 85) / 100);
-        gz_p85 = zs[p85_idx];
-        return true;
+        return found;
     }
 
     CellKey2D toConsistencyCell(float x, float y) const
@@ -1106,35 +1197,31 @@ private:
     std::unordered_map<CellKey2D, std::vector<LayerConsistencyStat>, CellKey2DHash>
     buildSubmapConsistencyStats(
         const std::vector<TransformedSubmapClouds> &submap_clouds,
-        const CloudType &measured_ground) const
+        const GroundHashGrid &measured_ground_grid) const
     {
         std::unordered_map<CellKey2D, std::vector<LayerConsistencyStat>, CellKey2DHash> stats;
-        if (measured_ground.empty())
+        if (measured_ground_grid.empty())
             return stats;
 
-        pcl::PointCloud<pcl::PointXY>::Ptr gnd_2d(new pcl::PointCloud<pcl::PointXY>);
-        gnd_2d->reserve(measured_ground.size());
-        for (const auto &pt : measured_ground.points)
-            gnd_2d->push_back(pcl::PointXY{pt.x, pt.y});
-        pcl::KdTreeFLANN<pcl::PointXY> gnd_kd;
-        gnd_kd.setInputCloud(gnd_2d);
-
+        const float inv_cell = 1.0f / m_dynamic_consistency_cell;
         const float clearance = static_cast<float>(m_obstacle_ground_clearance);
         const float p85_clearance = m_obstacle_p85_clearance;
         const float max_h = m_dynamic_consistency_max_h;
 
-        std::vector<int> idx;
-        std::vector<float> sq_d;
-        std::vector<float> zs;
+        stats.reserve(measured_ground_grid.size());
 
         for (const auto &sm : submap_clouds)
         {
             std::unordered_map<CellKey2D, std::vector<float>, CellKey2DHash> sm_ground_layers;
+            sm_ground_layers.reserve(sm.ground_cloud.size() / 4 + 16);
             for (const auto &pt : sm.ground_cloud.points)
             {
                 if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
                     continue;
-                auto &vec = sm_ground_layers[toConsistencyCell(pt.x, pt.y)];
+                const CellKey2D cell{
+                    static_cast<std::int32_t>(std::floor(pt.x * inv_cell)),
+                    static_cast<std::int32_t>(std::floor(pt.y * inv_cell))};
+                auto &vec = sm_ground_layers[cell];
                 bool found = false;
                 for (float z0 : vec)
                 {
@@ -1149,18 +1236,22 @@ private:
             }
 
             std::unordered_map<CellKey2D, std::vector<float>, CellKey2DHash> sm_obs_layers;
+            sm_obs_layers.reserve(sm.global_cloud.size() / 8 + 16);
             for (const auto &pt : sm.global_cloud.points)
             {
                 if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
                     continue;
                 float gz_med = 0.0f, gz_p85 = 0.0f;
-                if (!queryNeighborhoodGroundZ(gnd_kd, measured_ground, pt, 0.35f, idx, sq_d, zs, gz_med, gz_p85))
+                if (!queryGroundHashGrid(measured_ground_grid, inv_cell, pt, gz_med, gz_p85))
                     continue;
                 const float h_med = pt.z - gz_med;
                 const float h_p85 = pt.z - gz_p85;
                 if (h_med > clearance && h_p85 > p85_clearance && h_med <= max_h)
                 {
-                    auto &vec = sm_obs_layers[toConsistencyCell(pt.x, pt.y)];
+                    const CellKey2D cell{
+                        static_cast<std::int32_t>(std::floor(pt.x * inv_cell)),
+                        static_cast<std::int32_t>(std::floor(pt.y * inv_cell))};
+                    auto &vec = sm_obs_layers[cell];
                     bool found = false;
                     for (float z0 : vec)
                     {
@@ -1217,7 +1308,7 @@ private:
 
     CloudType extractFilteredObstacles(
         const CloudType &merged_global,
-        const CloudType &merged_ground,
+        const GroundHashGrid &ground_grid,
         const std::unordered_map<CellKey2D, std::vector<LayerConsistencyStat>, CellKey2DHash> &cell_consistency) const
     {
         CloudType raw_obstacles;
@@ -1225,22 +1316,13 @@ private:
         if (merged_global.empty())
             return raw_obstacles;
 
+        const float inv_cell = 1.0f / m_dynamic_consistency_cell;
         const float clearance = static_cast<float>(m_obstacle_ground_clearance);
         const float p85_clearance = m_obstacle_p85_clearance;
         const float max_h = m_dynamic_consistency_max_h;
 
-        if (!merged_ground.empty())
+        if (!ground_grid.empty())
         {
-            pcl::PointCloud<pcl::PointXY>::Ptr gnd_2d(new pcl::PointCloud<pcl::PointXY>);
-            gnd_2d->reserve(merged_ground.size());
-            for (const auto &pt : merged_ground.points)
-                gnd_2d->push_back(pcl::PointXY{pt.x, pt.y});
-            pcl::KdTreeFLANN<pcl::PointXY> gnd_kd;
-            gnd_kd.setInputCloud(gnd_2d);
-
-            std::vector<int> idx;
-            std::vector<float> sq_d;
-            std::vector<float> zs;
             raw_obstacles.reserve(merged_global.size() / 2);
             is_low_obstacle.reserve(merged_global.size() / 2);
 
@@ -1250,7 +1332,7 @@ private:
                 if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
                     continue;
                 float gz_med = 0.0f, gz_p85 = 0.0f;
-                if (queryNeighborhoodGroundZ(gnd_kd, merged_ground, pt, 0.35f, idx, sq_d, zs, gz_med, gz_p85))
+                if (queryGroundHashGrid(ground_grid, inv_cell, pt, gz_med, gz_p85))
                 {
                     const float h_med = pt.z - gz_med;
                     const float h_p85 = pt.z - gz_p85;
@@ -1260,7 +1342,9 @@ private:
                     const bool low = (h_med <= max_h);
                     if (low && m_dynamic_consistency_enabled && !cell_consistency.empty())
                     {
-                        const auto cell = toConsistencyCell(pt.x, pt.y);
+                        const CellKey2D cell{
+                            static_cast<std::int32_t>(std::floor(pt.x * inv_cell)),
+                            static_cast<std::int32_t>(std::floor(pt.y * inv_cell))};
                         auto it = cell_consistency.find(cell);
                         if (it != cell_consistency.end())
                         {
@@ -1306,19 +1390,28 @@ private:
             }
         }
 
-        // Remove isolated low-height outlier points (< min_neighbors within outlier_radius),
-        // preserving all tall structures and dense low obstacles/curbs.
+        // Remove isolated low-height outlier points (< min_neighbors within outlier_radius)
+        // via O(1) 3D spatial hash grid, preserving all tall structures and dense low curbs.
         if (m_obstacle_outlier_radius <= 0.01f || m_obstacle_outlier_min_neighbors <= 1 ||
             raw_obstacles.empty())
         {
             return raw_obstacles;
         }
 
-        CloudType::Ptr obs_ptr(new CloudType(raw_obstacles));
-        pcl::KdTreeFLANN<PointType> obs_kd;
-        obs_kd.setInputCloud(obs_ptr);
-        std::vector<int> o_idx;
-        std::vector<float> o_sq_d;
+        const float r = m_obstacle_outlier_radius;
+        const float r2 = r * r;
+        const float inv_r = 1.0f / r;
+        std::unordered_map<CellKey3D, std::vector<std::size_t>, CellKey3DHash> obs_grid;
+        obs_grid.reserve(raw_obstacles.size() / 2 + 64);
+        for (std::size_t i = 0; i < raw_obstacles.size(); ++i)
+        {
+            const auto &pt = raw_obstacles.points[i];
+            obs_grid[CellKey3D{
+                static_cast<std::int32_t>(std::floor(pt.x * inv_r)),
+                static_cast<std::int32_t>(std::floor(pt.y * inv_r)),
+                static_cast<std::int32_t>(std::floor(pt.z * inv_r))}].push_back(i);
+        }
+
         CloudType filtered;
         filtered.reserve(raw_obstacles.size());
         for (std::size_t i = 0; i < raw_obstacles.size(); ++i)
@@ -1328,12 +1421,38 @@ private:
                 filtered.push_back(raw_obstacles.points[i]);
                 continue;
             }
-            o_idx.clear();
-            o_sq_d.clear();
-            const int cnt = obs_kd.radiusSearch(
-                raw_obstacles.points[i], m_obstacle_outlier_radius, o_idx, o_sq_d);
+            const auto &pt = raw_obstacles.points[i];
+            const std::int32_t cx = static_cast<std::int32_t>(std::floor(pt.x * inv_r));
+            const std::int32_t cy = static_cast<std::int32_t>(std::floor(pt.y * inv_r));
+            const std::int32_t cz = static_cast<std::int32_t>(std::floor(pt.z * inv_r));
+            int cnt = 0;
+            for (int dx = -1; dx <= 1 && cnt < m_obstacle_outlier_min_neighbors; ++dx)
+            {
+                for (int dy = -1; dy <= 1 && cnt < m_obstacle_outlier_min_neighbors; ++dy)
+                {
+                    for (int dz = -1; dz <= 1 && cnt < m_obstacle_outlier_min_neighbors; ++dz)
+                    {
+                        auto it = obs_grid.find(CellKey3D{cx + dx, cy + dy, cz + dz});
+                        if (it == obs_grid.end())
+                            continue;
+                        for (std::size_t j : it->second)
+                        {
+                            const auto &q = raw_obstacles.points[j];
+                            const float ddx = q.x - pt.x;
+                            const float ddy = q.y - pt.y;
+                            const float ddz = q.z - pt.z;
+                            if (ddx * ddx + ddy * ddy + ddz * ddz <= r2)
+                            {
+                                ++cnt;
+                                if (cnt >= m_obstacle_outlier_min_neighbors)
+                                    break;
+                            }
+                        }
+                    }
+                }
+            }
             if (cnt >= m_obstacle_outlier_min_neighbors)
-                filtered.push_back(raw_obstacles.points[i]);
+                filtered.push_back(pt);
         }
         return filtered;
     }
@@ -1350,34 +1469,44 @@ private:
         const float chassis_r = m_blind_spot_chassis_radius;
         const float obs_margin = m_blind_spot_obstacle_margin;
         const float skip_r = m_blind_spot_existing_ground_skip;
+        const float skip_r2 = skip_r * skip_r;
 
-        pcl::KdTreeFLANN<pcl::PointXY> global_kd;
+        // Spatial 2D hash grids replace FLANN KD-trees for O(1) neighbor queries across many submaps.
+        constexpr float kGlobalCellM = 1.0f;
+        std::unordered_map<CellKey2D, std::vector<std::size_t>, CellKey2DHash> global_grid;
         const bool has_global = !merged_global.empty();
         if (has_global)
         {
-            pcl::PointCloud<pcl::PointXY>::Ptr glb_2d(new pcl::PointCloud<pcl::PointXY>);
-            glb_2d->reserve(merged_global.size());
-            for (const auto &pt : merged_global.points)
-                glb_2d->push_back(pcl::PointXY{pt.x, pt.y});
-            global_kd.setInputCloud(glb_2d);
+            global_grid.reserve(merged_global.size() / 16 + 64);
+            for (std::size_t i = 0; i < merged_global.size(); ++i)
+            {
+                const auto &pt = merged_global.points[i];
+                if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                    continue;
+                global_grid[CellKey2D{
+                    static_cast<std::int32_t>(std::floor(pt.x / kGlobalCellM)),
+                    static_cast<std::int32_t>(std::floor(pt.y / kGlobalCellM))}].push_back(i);
+            }
         }
 
-        pcl::KdTreeFLANN<pcl::PointXY> ground_kd;
+        std::unordered_map<CellKey2D, std::vector<std::size_t>, CellKey2DHash> gnd_skip_grid;
         const bool check_existing = (skip_r > 0.01f && !merged_ground.empty());
+        const float inv_skip = check_existing ? (1.0f / skip_r) : 1.0f;
         if (check_existing)
         {
-            pcl::PointCloud<pcl::PointXY>::Ptr gnd_2d(new pcl::PointCloud<pcl::PointXY>);
-            gnd_2d->reserve(merged_ground.size());
-            for (const auto &pt : merged_ground.points)
-                gnd_2d->push_back(pcl::PointXY{pt.x, pt.y});
-            ground_kd.setInputCloud(gnd_2d);
+            gnd_skip_grid.reserve(merged_ground.size() / 4 + 64);
+            for (std::size_t i = 0; i < merged_ground.size(); ++i)
+            {
+                const auto &pt = merged_ground.points[i];
+                if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                    continue;
+                gnd_skip_grid[CellKey2D{
+                    static_cast<std::int32_t>(std::floor(pt.x * inv_skip)),
+                    static_cast<std::int32_t>(std::floor(pt.y * inv_skip))}].push_back(i);
+            }
         }
 
         CloudType fill_cloud;
-        std::vector<int> nbr_idx;
-        std::vector<float> nbr_sq_d;
-        std::vector<int> g_idx;
-        std::vector<float> g_sq_d;
 
         for (const auto &anchor : anchors)
         {
@@ -1411,34 +1540,43 @@ private:
             if (has_global)
             {
                 const float search_r = max_r + obs_margin + 0.10f;
-                nbr_idx.clear();
-                nbr_sq_d.clear();
-                if (global_kd.radiusSearch(pcl::PointXY{sx, sy}, search_r, nbr_idx, nbr_sq_d) > 0)
+                const float search_r2 = search_r * search_r;
+                const int cr = static_cast<int>(std::ceil(search_r / kGlobalCellM));
+                const std::int32_t cx0 = static_cast<std::int32_t>(std::floor(sx / kGlobalCellM));
+                const std::int32_t cy0 = static_cast<std::int32_t>(std::floor(sy / kGlobalCellM));
+                for (int dx = -cr; dx <= cr; ++dx)
                 {
-                    for (std::size_t i = 0; i < nbr_idx.size(); ++i)
+                    for (int dy = -cr; dy <= cr; ++dy)
                     {
-                        const auto &pt = merged_global.points[nbr_idx[i]];
-                        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                        auto it = global_grid.find(CellKey2D{cx0 + dx, cy0 + dy});
+                        if (it == global_grid.end())
                             continue;
-                        const float r_xy = std::sqrt(nbr_sq_d[i]);
-                        if (r_xy < 0.25f)
-                            continue;
-                        const Eigen::Vector3d dp(
-                            static_cast<double>(pt.x) - contact_origin.x(),
-                            static_cast<double>(pt.y) - contact_origin.y(),
-                            static_cast<double>(pt.z) - contact_origin.z());
-                        const float h = static_cast<float>(dp.dot(body_up));
-                        const bool is_obstacle = (h >= m_blind_spot_obs_min_h && h <= m_blind_spot_obs_max_h);
-                        const bool is_drop_off = (h <= -m_blind_spot_drop_depth && h >= -1.5f);
-                        if (!is_obstacle && !is_drop_off)
-                            continue;
-                        float ang = std::atan2(pt.y - sy, pt.x - sx);
-                        if (ang < 0.0f)
-                            ang += kTwoPi;
-                        const int s = std::clamp(
-                            static_cast<int>(std::floor(ang * sector_scale)), 0, kNumSectors - 1);
-                        sector_nearest_block[static_cast<std::size_t>(s)] =
-                            std::min(sector_nearest_block[static_cast<std::size_t>(s)], r_xy);
+                        for (std::size_t idx_g : it->second)
+                        {
+                            const auto &pt = merged_global.points[idx_g];
+                            const float ddx = pt.x - sx;
+                            const float ddy = pt.y - sy;
+                            const float d2 = ddx * ddx + ddy * ddy;
+                            if (d2 > search_r2 || d2 < 0.25f * 0.25f)
+                                continue;
+                            const float r_xy = std::sqrt(d2);
+                            const Eigen::Vector3d dp(
+                                static_cast<double>(pt.x) - contact_origin.x(),
+                                static_cast<double>(pt.y) - contact_origin.y(),
+                                static_cast<double>(pt.z) - contact_origin.z());
+                            const float h = static_cast<float>(dp.dot(body_up));
+                            const bool is_obstacle = (h >= m_blind_spot_obs_min_h && h <= m_blind_spot_obs_max_h);
+                            const bool is_drop_off = (h <= -m_blind_spot_drop_depth && h >= -1.5f);
+                            if (!is_obstacle && !is_drop_off)
+                                continue;
+                            float ang = std::atan2(ddy, ddx);
+                            if (ang < 0.0f)
+                                ang += kTwoPi;
+                            const int s = std::clamp(
+                                static_cast<int>(std::floor(ang * sector_scale)), 0, kNumSectors - 1);
+                            sector_nearest_block[static_cast<std::size_t>(s)] =
+                                std::min(sector_nearest_block[static_cast<std::size_t>(s)], r_xy);
+                        }
                     }
                 }
             }
@@ -1489,22 +1627,32 @@ private:
 
                     if (check_existing)
                     {
-                        g_idx.clear();
-                        g_sq_d.clear();
-                        if (ground_kd.radiusSearch(pcl::PointXY{px, py}, skip_r, g_idx, g_sq_d) > 0)
+                        const std::int32_t gx = static_cast<std::int32_t>(std::floor(px * inv_skip));
+                        const std::int32_t gy = static_cast<std::int32_t>(std::floor(py * inv_skip));
+                        bool has_same_layer_measured = false;
+                        for (int dx = -1; dx <= 1 && !has_same_layer_measured; ++dx)
                         {
-                            bool has_same_layer_measured = false;
-                            for (int gi : g_idx)
+                            for (int dy = -1; dy <= 1 && !has_same_layer_measured; ++dy)
                             {
-                                if (std::fabs(merged_ground.points[gi].z - pz) <= 0.45f)
+                                auto it = gnd_skip_grid.find(CellKey2D{gx + dx, gy + dy});
+                                if (it == gnd_skip_grid.end())
+                                    continue;
+                                for (std::size_t gi : it->second)
                                 {
-                                    has_same_layer_measured = true;
-                                    break;
+                                    const auto &gp = merged_ground.points[gi];
+                                    const float ddx = gp.x - px;
+                                    const float ddy = gp.y - py;
+                                    if (ddx * ddx + ddy * ddy <= skip_r2 &&
+                                        std::fabs(gp.z - pz) <= 0.45f)
+                                    {
+                                        has_same_layer_measured = true;
+                                        break;
+                                    }
                                 }
                             }
-                            if (has_same_layer_measured)
-                                continue;
                         }
+                        if (has_same_layer_measured)
+                            continue;
                     }
 
                     PointType pt{};
