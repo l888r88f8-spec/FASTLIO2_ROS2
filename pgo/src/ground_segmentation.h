@@ -18,6 +18,10 @@ struct GroundSegmentationConfig
     double max_step_height{0.0};
     double plane_max_angle_deg{35.0};
     int plane_min_points{80};
+    double max_ground_range_m{12.0};
+    double max_seed_horizontal_gap_m{2.5};
+    double wall_column_range_tol_m{0.25};
+    double wall_column_min_z_span_m{0.20};
 };
 
 pcl::PointCloud<pcl::PointXYZI> segmentProjectedGround(

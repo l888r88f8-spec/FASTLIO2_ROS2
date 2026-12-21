@@ -30,6 +30,13 @@ RingPlaneExport::RingPlaneExport(const YAML::Node &settings, const YAML::Node &l
     config_.max_step_height = settings["max_step_height"].as<double>(config_.max_step_height);
     config_.plane_max_angle_deg = settings["plane_max_angle_deg"].as<double>(config_.plane_max_angle_deg);
     config_.plane_min_points = settings["plane_min_points"].as<int>(config_.plane_min_points);
+    config_.max_ground_range_m = settings["max_ground_range_m"].as<double>(config_.max_ground_range_m);
+    config_.max_seed_horizontal_gap_m =
+        settings["max_seed_horizontal_gap_m"].as<double>(config_.max_seed_horizontal_gap_m);
+    config_.wall_column_range_tol_m =
+        settings["wall_column_range_tol_m"].as<double>(config_.wall_column_range_tol_m);
+    config_.wall_column_min_z_span_m =
+        settings["wall_column_min_z_span_m"].as<double>(config_.wall_column_min_z_span_m);
 }
 
 Eigen::Isometry3d RingPlaneExport::imuFromLidar() const

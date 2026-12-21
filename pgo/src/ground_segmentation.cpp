@@ -38,13 +38,6 @@ GroundRingRange normalizeGroundScanRange(
     return {start, end};
 }
 
-GroundRingRange fullGroundClassificationRange(int scanCount)
-{
-    if (scanCount <= 0)
-        return {0, -1};
-    return {0, scanCount - 1};
-}
-
 bool isGroundOutputRing(int ring, const GroundRingRange &range)
 {
     return ring >= range.start && ring <= range.end;
@@ -110,6 +103,7 @@ class CurrentGroundEngine {
     for(std::size_t index=0;index<valid.size();++index)
       if(valid[index]) rangeMat.at<float>(index/columns,index%columns)=0.0F;
     resetGroundMatrix();
+    buildSortedColumnsAndWallMask();
   }
   pcl::PointCloud<PointType> run() {
     auto ground = std::make_shared<pcl::PointCloud<PointType>>();
@@ -117,10 +111,20 @@ class CurrentGroundEngine {
     return std::move(*ground);
   }
  private:
+  struct ColumnEntry
+  {
+    int row;
+    float r;
+    float z;
+    bool is_wall;
+  };
+
   const GroundSegmentationConfig& config_;
   int rows_,columns_;
   const pcl::PointCloud<PointType>* fullCloud;
   cv::Mat rangeMat,groundMat;
+  std::vector<std::vector<ColumnEntry>> sortedColumns_;
+
     // 清空或重建当前帧的地面分类矩阵。
     void resetGroundMatrix()
     {
@@ -132,7 +136,93 @@ class CurrentGroundEngine {
         groundMat.setTo(cv::Scalar::all(0));
     }
 
-    // 利用低线束相邻点构造初始地面种子点云。
+    // 按方位角列将有效点依水平距离从近到远排序，并标记竖直墙柱点，
+    // 消除对雷达 ring 编号升/降序方向的依赖，并防止斜坡拟合平面远距外推切入竖直墙面。
+    void buildSortedColumnsAndWallMask()
+    {
+        sortedColumns_.clear();
+        sortedColumns_.resize(static_cast<std::size_t>(columns_));
+        const bool has_range_limit = (config_.max_ground_range_m > 0.0);
+        const float keep_max_r = has_range_limit
+            ? static_cast<float>(config_.max_ground_range_m + std::max(0.5, config_.wall_column_range_tol_m))
+            : std::numeric_limits<float>::infinity();
+        const bool detect_walls =
+            (config_.wall_column_min_z_span_m > 0.0 && config_.wall_column_range_tol_m > 0.0);
+        const float wall_r_tol = static_cast<float>(config_.wall_column_range_tol_m);
+        const float wall_min_dz = static_cast<float>(config_.wall_column_min_z_span_m);
+        constexpr float kWallMaxDz = 1.20f;
+        // tan(50 deg) ~= 1.1918: well above 30 deg drivable ramps (tan=0.577) and below
+        // vertical walls even when viewed from a 30 deg pitched vehicle (tan(60 deg)=1.732).
+        constexpr float kWallMinSlope = 1.1918f;
+        const float strict_above_r_tol = std::min(0.08f, wall_r_tol);
+
+        for (int j = 0; j < columns_; ++j)
+        {
+            auto &col = sortedColumns_[static_cast<std::size_t>(j)];
+            col.reserve(static_cast<std::size_t>(rows_));
+            for (int i = 0; i < rows_; ++i)
+            {
+                if (!hasValidGroundCell(i, j))
+                    continue;
+                const PointType &pt = fullCloud->points[j + i * columns_];
+                const float r = std::hypot(pt.x, pt.y);
+                if (!std::isfinite(r) || r > keep_max_r)
+                    continue;
+                col.push_back(ColumnEntry{i, r, pt.z, false});
+            }
+            if (col.size() < 2u)
+                continue;
+            std::sort(col.begin(), col.end(), [](const ColumnEntry &a, const ColumnEntry &b) {
+                if (a.r != b.r)
+                    return a.r < b.r;
+                return a.z < b.z;
+            });
+            if (!detect_walls)
+                continue;
+
+            const std::size_t n = col.size();
+            for (std::size_t k = 0; k < n; ++k)
+            {
+                for (std::size_t m = k + 1; m < n; ++m)
+                {
+                    const float dr = col[m].r - col[k].r;
+                    if (dr > wall_r_tol)
+                        break;
+                    const float dz = col[m].z - col[k].z;
+                    const float abs_dz = std::fabs(dz);
+                    if (abs_dz < wall_min_dz || abs_dz > kWallMaxDz)
+                        continue;
+                    if (abs_dz > std::max(0.01f, dr) * kWallMinSlope)
+                    {
+                        // Always mark the upper point of a steep vertical pair as wall;
+                        // also mark the lower point when it sits directly under the upper
+                        // point on the same vertical wall face (|dr| <= 0.08m), preserving
+                        // flat floor points slightly in front of the wall foot.
+                        if (dz > 0.0f)
+                        {
+                            col[m].is_wall = true;
+                            if (dr <= strict_above_r_tol)
+                                col[k].is_wall = true;
+                        }
+                        else
+                        {
+                            col[k].is_wall = true;
+                            if (dr <= strict_above_r_tol)
+                                col[m].is_wall = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bool withinGroundRange(float r) const
+    {
+        return config_.max_ground_range_m <= 0.0 ||
+               static_cast<double>(r) <= config_.max_ground_range_m;
+    }
+
+    // 利用近处非墙面相邻点构造初始地面种子点云（按水平距离由近到远，限制最大跨距）。
     void buildGroundSeedCloud(pcl::PointCloud<PointType>::Ptr seedCloud)
     {
         seedCloud->clear();
@@ -142,37 +232,55 @@ class CurrentGroundEngine {
             return;
 
         const float groundAngleThresholdRad = config_.angle_threshold_deg * kDegToRad;
+        const bool has_gap_limit = (config_.max_seed_horizontal_gap_m > 0.0);
+        const float max_seed_gap = static_cast<float>(config_.max_seed_horizontal_gap_m);
+
         for (int j = 0; j < columns_; ++j)
         {
-            for (int i = groundScanStart; i < groundScanEnd; ++i)
+            const auto &col = sortedColumns_[static_cast<std::size_t>(j)];
+            std::size_t prev_idx = col.size();
+            for (std::size_t k = 0; k < col.size(); ++k)
             {
-                if (rangeMat.at<float>(i, j) == FLT_MAX ||
-                    rangeMat.at<float>(i + 1, j) == FLT_MAX)
+                const auto &cur = col[k];
+                if (!withinGroundRange(cur.r))
+                    break;
+                if (prev_idx < col.size() && (cur.z - col[prev_idx].z) > 1.20f)
                 {
-                    groundMat.at<signed char>(i, j) = -1;
+                    // Overhead structure (bridge underside / ceiling): skip without
+                    // breaking ground seed pairing underneath.
                     continue;
                 }
-
-                const int lowerInd = j + i * columns_;
-                const int upperInd = j + (i + 1) * columns_;
-                const PointType &lowerPoint = fullCloud->points[lowerInd];
-                const PointType &upperPoint = fullCloud->points[upperInd];
-
-                const float dX = upperPoint.x - lowerPoint.x;
-                const float dY = upperPoint.y - lowerPoint.y;
-                const float dZ = upperPoint.z - lowerPoint.z;
-                const float horizontalDistance = std::sqrt(dX * dX + dY * dY);
-                if (horizontalDistance < kMinPlaneNorm)
+                if (cur.is_wall)
+                    break;
+                if (!shouldOutputGroundPoint(cur.row))
                     continue;
 
-                const float verticalAngle = std::atan2(dZ, horizontalDistance);
-                if (std::fabs(verticalAngle) <= groundAngleThresholdRad)
+                if (prev_idx < col.size())
                 {
-                    groundMat.at<signed char>(i, j) = 1;
-                    groundMat.at<signed char>(i + 1, j) = 1;
-                    seedCloud->push_back(lowerPoint);
-                    seedCloud->push_back(upperPoint);
+                    const auto &nearEntry = col[prev_idx];
+                    const int lowerInd = j + nearEntry.row * columns_;
+                    const int upperInd = j + cur.row * columns_;
+                    const PointType &lowerPoint = fullCloud->points[lowerInd];
+                    const PointType &upperPoint = fullCloud->points[upperInd];
+
+                    const float dX = upperPoint.x - lowerPoint.x;
+                    const float dY = upperPoint.y - lowerPoint.y;
+                    const float dZ = upperPoint.z - lowerPoint.z;
+                    const float horizontalDistance = std::sqrt(dX * dX + dY * dY);
+                    if (horizontalDistance >= kMinPlaneNorm &&
+                        (!has_gap_limit || horizontalDistance <= max_seed_gap))
+                    {
+                        const float verticalAngle = std::atan2(dZ, horizontalDistance);
+                        if (std::fabs(verticalAngle) <= groundAngleThresholdRad)
+                        {
+                            groundMat.at<signed char>(nearEntry.row, j) = 1;
+                            groundMat.at<signed char>(cur.row, j) = 1;
+                            seedCloud->push_back(lowerPoint);
+                            seedCloud->push_back(upperPoint);
+                        }
+                    }
                 }
+                prev_idx = k;
             }
         }
     }
@@ -213,14 +321,6 @@ class CurrentGroundEngine {
     {
         const auto range = normalizeGroundScanRange(
             config_.scan_start_index, config_.scan_end_index, rows_);
-        return {range.start, range.end};
-    }
-
-    // 返回参与地面/非地面判定的 ring 行号范围。
-    // 非地面点云需要从全部 ring 中剔除地面点。
-    std::pair<int, int> getGroundClassificationRange() const
-    {
-        const auto range = fullGroundClassificationRange(rows_);
         return {range.start, range.end};
     }
 
@@ -282,101 +382,218 @@ class CurrentGroundEngine {
         return to.z - from.z - expectedRise > config_.max_step_height;
     }
 
-    // 从 groundMat 中收集真实量测到的地面种子点。
+    static float signedHeightAbovePlane(const PointType &point,
+                                        const pcl::ModelCoefficients &plane)
+    {
+        if (plane.values.size() < 4 || std::fabs(plane.values[2]) < kMinPlaneNorm)
+            return 0.0f;
+        const float expected_z =
+            -(plane.values[0] * point.x + plane.values[1] * point.y + plane.values[3]) /
+            plane.values[2];
+        return point.z - expected_z;
+    }
+
+    // 从 groundMat 中收集真实量测到的地面种子点（拟合失败回退路径，仍执行距离、墙柱与台阶约束）。
     void collectMeasuredGroundSeeds(pcl::PointCloud<PointType>::Ptr groundOutput)
     {
         groundOutput->clear();
-        const auto [groundScanStart, groundScanEnd] = getGroundScanRange();
-        for (int i = groundScanStart; i <= groundScanEnd; ++i)
-        {
-            for (int j = 0; j < columns_; ++j)
-            {
-                if (groundMat.at<signed char>(i, j) != 1 || !hasValidGroundCell(i, j))
-                    continue;
+        constexpr float kOverheadClearanceM = 1.20f;
+        const float max_slope = std::tan(config_.angle_threshold_deg * kDegToRad);
+        const float max_gap = (config_.max_seed_horizontal_gap_m > 0.0)
+            ? std::max(4.5f, static_cast<float>(config_.max_seed_horizontal_gap_m * 1.8))
+            : std::numeric_limits<float>::infinity();
 
-                groundOutput->push_back(fullCloud->points[j + i * columns_]);
+        for (int j = 0; j < columns_; ++j)
+        {
+            const auto &col = sortedColumns_[static_cast<std::size_t>(j)];
+            bool has_prev = false;
+            bool has_slope = false;
+            float prev_r = 0.0f;
+            float prev_z = 0.0f;
+            float prev_slope = 0.0f;
+
+            for (const auto &entry : col)
+            {
+                if (!withinGroundRange(entry.r))
+                    break;
+                if (has_prev && (entry.z - prev_z) > kOverheadClearanceM)
+                    continue;
+                if (entry.is_wall)
+                    break;
+                if (has_prev)
+                {
+                    const float dr = entry.r - prev_r;
+                    const float dz = entry.z - prev_z;
+                    const float expected_rise = has_slope ? (prev_slope * dr) : 0.0f;
+                    if (config_.max_step_height > 0.0 &&
+                        (dz - expected_rise) > static_cast<float>(config_.max_step_height))
+                    {
+                        break;
+                    }
+                    if (dr > max_gap)
+                        break;
+                }
+                if (!shouldOutputGroundPoint(entry.row) ||
+                    groundMat.at<signed char>(entry.row, j) != 1)
+                {
+                    // Even an unpaired closer floor point establishes the lower baseline so
+                    // an upward step onto a flat raised platform cannot start a new seed run.
+                    if (!has_prev)
+                    {
+                        prev_r = entry.r;
+                        prev_z = entry.z;
+                        has_prev = true;
+                    }
+                    continue;
+                }
+
+                if (has_prev)
+                {
+                    const float dr = entry.r - prev_r;
+                    const float dz = entry.z - prev_z;
+                    if (dr >= kMinPlaneNorm)
+                    {
+                        const float local_slope = dz / dr;
+                        if (std::fabs(local_slope) > max_slope)
+                            break;
+                        prev_slope = std::clamp(local_slope, -max_slope, max_slope);
+                        has_slope = true;
+                    }
+                }
+                groundOutput->push_back(fullCloud->points[j + entry.row * columns_]);
+                prev_r = entry.r;
+                prev_z = entry.z;
+                has_prev = true;
             }
         }
     }
 
-    // 根据拟合平面按列向上连续提取地面，避免把悬空同平面点误判为地面。
+    // 根据拟合平面按水平距离由近到远连续提取地面，遇竖直墙柱或台阶截断，跳过头顶高架桥底。
     void extractGroundPointsFromPlane(const pcl::ModelCoefficients::Ptr &coefficients,
                                       const cv::Mat &seedMat,
                                       pcl::PointCloud<PointType>::Ptr groundOutput)
     {
         groundOutput->clear();
-        const auto [groundScanStart, groundScanEnd] = getGroundScanRange();
-        const auto [classificationStart, classificationEnd] =
-            getGroundClassificationRange();
+        constexpr float kOverheadClearanceM = 1.20f;
+        const float max_propagate_gap = (config_.max_seed_horizontal_gap_m > 0.0)
+            ? std::max(4.5f, static_cast<float>(config_.max_seed_horizontal_gap_m * 1.8))
+            : std::numeric_limits<float>::infinity();
 
         for (int j = 0; j < columns_; ++j)
         {
-            int minConfirmedRow = rows_;
-            int maxConfirmedRow = -1;
-            int blockedRow = classificationEnd + 1;
-            for (int i = groundScanStart; i <= groundScanEnd; ++i)
-            {
-                if (!hasValidGroundCell(i, j))
-                    continue;
-
-                const int index = j + i * columns_;
-                const PointType &point = fullCloud->points[index];
-                const bool nearPlane =
-                    pointToPlaneDistance(point, *coefficients) <= config_.plane_distance;
-                if (seedMat.at<signed char>(i, j) != 1 || !nearPlane)
-                    continue;
-
-                // A flat surface past the curb can form its own seed pair.
-                if (maxConfirmedRow >= 0 && crossesUpwardStep(maxConfirmedRow, i, j, *coefficients))
-                {
-                    blockedRow = i;
-                    break;
-                }
-                markGroundCellForNonGroundFiltering(i, j, point, groundOutput);
-                minConfirmedRow = std::min(minConfirmedRow, i);
-                maxConfirmedRow = std::max(maxConfirmedRow, i);
-            }
-
-            if (maxConfirmedRow < 0)
+            const auto &col = sortedColumns_[static_cast<std::size_t>(j)];
+            if (col.empty())
                 continue;
 
-            int previousGroundRow = maxConfirmedRow;
-            for (int i = maxConfirmedRow + 1; i < blockedRow; ++i)
-            {
-                if (!hasValidGroundCell(i, j))
-                    break;
+            std::size_t minConfirmedIdx = col.size();
+            std::size_t maxConfirmedIdx = col.size();
+            std::size_t blockedIdx = col.size();
 
-                const int index = j + i * columns_;
-                const PointType &point = fullCloud->points[index];
+            for (std::size_t k = 0; k < col.size(); ++k)
+            {
+                const auto &entry = col[k];
+                if (!withinGroundRange(entry.r))
+                {
+                    blockedIdx = k;
+                    break;
+                }
+                const PointType &point = fullCloud->points[j + entry.row * columns_];
+                const float height_above = signedHeightAbovePlane(point, *coefficients);
+                if (height_above > kOverheadClearanceM)
+                {
+                    // Overhead ceiling / upper-deck underside: skip without blocking ground below.
+                    continue;
+                }
+                if (entry.is_wall)
+                {
+                    blockedIdx = k;
+                    break;
+                }
                 const bool nearPlane =
                     pointToPlaneDistance(point, *coefficients) <= config_.plane_distance;
-                if (!nearPlane || !isGroundConnected(previousGroundRow, j, i, j) ||
-                    crossesUpwardStep(previousGroundRow, i, j, *coefficients))
+                if (maxConfirmedIdx < col.size())
+                {
+                    if (crossesUpwardStep(col[maxConfirmedIdx].row, entry.row, j, *coefficients))
+                    {
+                        blockedIdx = k;
+                        break;
+                    }
+                    if (!nearPlane && config_.max_step_height > 0.0 &&
+                        height_above > static_cast<float>(config_.max_step_height))
+                    {
+                        blockedIdx = k;
+                        break;
+                    }
+                }
+                if (seedMat.at<signed char>(entry.row, j) != 1 || !nearPlane)
+                    continue;
+                if (maxConfirmedIdx < col.size() &&
+                    (entry.r - col[maxConfirmedIdx].r) > max_propagate_gap)
+                {
+                    blockedIdx = k;
                     break;
+                }
 
-                markGroundCellForNonGroundFiltering(i, j, point, groundOutput);
-                previousGroundRow = i;
+                markGroundCellForNonGroundFiltering(entry.row, j, point, groundOutput);
+                if (minConfirmedIdx == col.size())
+                    minConfirmedIdx = k;
+                maxConfirmedIdx = k;
             }
 
-            previousGroundRow = minConfirmedRow;
-            for (int i = minConfirmedRow - 1; i >= classificationStart; --i)
-            {
-                if (!hasValidGroundCell(i, j))
-                    break;
+            if (maxConfirmedIdx == col.size())
+                continue;
 
-                const int index = j + i * columns_;
-                const PointType &point = fullCloud->points[index];
+            // Propagate outward (increasing range) from the farthest confirmed seed.
+            std::size_t prevIdx = maxConfirmedIdx;
+            for (std::size_t k = maxConfirmedIdx + 1u; k < blockedIdx; ++k)
+            {
+                const auto &entry = col[k];
+                if (!withinGroundRange(entry.r))
+                    break;
+                const PointType &point = fullCloud->points[j + entry.row * columns_];
+                const float height_above = signedHeightAbovePlane(point, *coefficients);
+                if (height_above > kOverheadClearanceM)
+                    continue;
+                if (entry.is_wall)
+                    break;
+                if ((entry.r - col[prevIdx].r) > max_propagate_gap)
+                    break;
                 const bool nearPlane =
                     pointToPlaneDistance(point, *coefficients) <= config_.plane_distance;
-                if (!nearPlane || !isGroundConnected(i, j, previousGroundRow, j) ||
-                    crossesUpwardStep(previousGroundRow, i, j, *coefficients))
+                if (!nearPlane || !isGroundConnected(col[prevIdx].row, j, entry.row, j) ||
+                    crossesUpwardStep(col[prevIdx].row, entry.row, j, *coefficients))
+                {
                     break;
+                }
+                markGroundCellForNonGroundFiltering(entry.row, j, point, groundOutput);
+                prevIdx = k;
+            }
 
-                markGroundCellForNonGroundFiltering(i, j, point, groundOutput);
-                previousGroundRow = i;
+            // Propagate inward (decreasing range) from the nearest confirmed seed.
+            prevIdx = minConfirmedIdx;
+            for (std::size_t k = minConfirmedIdx; k > 0u; --k)
+            {
+                const std::size_t idx = k - 1u;
+                const auto &entry = col[idx];
+                const PointType &point = fullCloud->points[j + entry.row * columns_];
+                const float height_above = signedHeightAbovePlane(point, *coefficients);
+                if (height_above > kOverheadClearanceM)
+                    continue;
+                if (entry.is_wall)
+                    break;
+                if ((col[prevIdx].r - entry.r) > max_propagate_gap)
+                    break;
+                const bool nearPlane =
+                    pointToPlaneDistance(point, *coefficients) <= config_.plane_distance;
+                if (!nearPlane || !isGroundConnected(entry.row, j, col[prevIdx].row, j) ||
+                    crossesUpwardStep(entry.row, col[prevIdx].row, j, *coefficients))
+                {
+                    break;
+                }
+                markGroundCellForNonGroundFiltering(entry.row, j, point, groundOutput);
+                prevIdx = idx;
             }
         }
-
     }
 
     // 通过种子构造与平面拟合，从当前扫描中提取局部地面。
