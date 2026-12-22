@@ -16,7 +16,7 @@ ring_plane:
   mode: export
   scan_start_index: 0
   scan_end_index: -1
-  angle_threshold_deg: 15.0
+  angle_threshold_deg: 25.0
   plane_distance: 0.15
   max_step_height: 0.15
   plane_max_angle_deg: 30.0
