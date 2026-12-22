@@ -109,6 +109,94 @@ LidarScan readHesaiScan(const sensor_msgs::msg::PointCloud2 &message,
         return scan;
     if (end - start > 1.0)
         throw std::invalid_argument("Hesai point timestamps must be in seconds within one scan");
+
+    // Compute front-face-only per-point surface normals on the ordered (rows x columns) range image.
+    // A single scan only observes one side of thin walls, so comparing this scan normal against the
+    // ikd-Tree fitted plane normal rejects fake horizontal planes bridging front/back faces of thin walls
+    // as well as 90-degree wall-floor corner fillets.
+    auto cellValid = [&](int r, int c) -> bool {
+        return std::isfinite(returns[static_cast<std::size_t>(r) * columns + c].range_squared);
+    };
+    auto cellPos = [&](int r, int c) -> V3D {
+        const PointType &pt = returns[static_cast<std::size_t>(r) * columns + c].point;
+        return V3D(pt.x, pt.y, pt.z);
+    };
+    for (int r = 0; r < rows; ++r)
+    {
+        for (int c = 0; c < columns; ++c)
+        {
+            const std::size_t idx = static_cast<std::size_t>(r) * columns + c;
+            if (!std::isfinite(returns[idx].range_squared))
+                continue;
+            const V3D p = cellPos(r, c);
+            const double rng = std::sqrt(static_cast<double>(returns[idx].range_squared));
+
+            bool has_h = false;
+            V3D vh = V3D::Zero();
+            const double max_hd = std::max(0.15, 0.30 * rng);
+            for (int step : {3, 2, 1})
+            {
+                double best_d = max_hd;
+                for (int sign : {-1, 1})
+                {
+                    const int cc = (c + sign * step + columns) % columns;
+                    if (!cellValid(r, cc))
+                        continue;
+                    const V3D diff = cellPos(r, cc) - p;
+                    const double d = diff.norm();
+                    if (d > 0.01 && d < best_d)
+                    {
+                        best_d = d;
+                        vh = diff;
+                        has_h = true;
+                    }
+                }
+                if (has_h)
+                    break;
+            }
+
+            bool has_v = false;
+            V3D vv = V3D::Zero();
+            double best_vd = std::numeric_limits<double>::infinity();
+            for (int dr : {-1, 1})
+            {
+                const int rr = r + dr;
+                if (rr < 0 || rr >= rows)
+                    continue;
+                for (int dc : {0, -1, 1, -2, 2})
+                {
+                    const int cc = (c + dc + columns) % columns;
+                    if (!cellValid(rr, cc))
+                        continue;
+                    const V3D diff = cellPos(rr, cc) - p;
+                    const double d = diff.norm();
+                    if (d > 0.02 && d < best_vd)
+                    {
+                        best_vd = d;
+                        vv = diff;
+                        has_v = true;
+                    }
+                    break;
+                }
+            }
+
+            if (has_h && has_v)
+            {
+                V3D nrm = vh.cross(vv);
+                const double nrm_len = nrm.norm();
+                if (nrm_len > 1e-6)
+                {
+                    nrm /= nrm_len;
+                    if (nrm.dot(-p) < 0.0)
+                        nrm = -nrm;
+                    returns[idx].point.normal_x = static_cast<float>(nrm(0));
+                    returns[idx].point.normal_y = static_cast<float>(nrm(1));
+                    returns[idx].point.normal_z = static_cast<float>(nrm(2));
+                }
+            }
+        }
+    }
+
     returns.erase(std::remove_if(returns.begin(), returns.end(),
                   [](const Return &point) { return !std::isfinite(point.range_squared); }), returns.end());
     std::sort(returns.begin(), returns.end(), [](const Return &a, const Return &b) {

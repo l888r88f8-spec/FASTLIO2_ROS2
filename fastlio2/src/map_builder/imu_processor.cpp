@@ -130,6 +130,15 @@ void IMUProcessor::undistort(SyncPackage &package)
             it_pcl->x = p_compensate(0);
             it_pcl->y = p_compensate(1);
             it_pcl->z = p_compensate(2);
+            V3D n_vec(it_pcl->normal_x, it_pcl->normal_y, it_pcl->normal_z);
+            if (n_vec.squaredNorm() > 1e-6)
+            {
+                const M3D r_rel = cur_r_il.transpose() * cur_r_wi.transpose() * point_rot * cur_r_il;
+                n_vec = r_rel * n_vec;
+                it_pcl->normal_x = static_cast<float>(n_vec(0));
+                it_pcl->normal_y = static_cast<float>(n_vec(1));
+                it_pcl->normal_z = static_cast<float>(n_vec(2));
+            }
             if (it_pcl == package.cloud->points.begin())
                 break;
         }

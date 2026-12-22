@@ -145,6 +145,22 @@ void LidarProcessor::incrCloudMap()
 
 void LidarProcessor::initCloudMap(PointVec &point_vec)
 {
+    if (m_config.map_resolution > 0.0 && !point_vec.empty())
+    {
+        CloudType::Ptr init_in(new CloudType);
+        init_in->points = point_vec;
+        init_in->width = static_cast<std::uint32_t>(init_in->points.size());
+        init_in->height = 1;
+        init_in->is_dense = true;
+
+        CloudType init_down;
+        pcl::VoxelGrid<PointType> init_filter;
+        init_filter.setLeafSize(m_config.map_resolution, m_config.map_resolution, m_config.map_resolution);
+        init_filter.setInputCloud(init_in);
+        init_filter.filter(init_down);
+        m_ikdtree->Build(init_down.points);
+        return;
+    }
     m_ikdtree->Build(point_vec);
 }
 
@@ -185,7 +201,24 @@ void LidarProcessor::process(SyncPackage &package)
 void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
 {
     static constexpr float kMaxNearSearchDist = 2.2361f;
+    static constexpr double kPlaneFitThresh = 0.04;
+    static constexpr double kMinScanNormalSqNorm = 0.64;  // |n_scan| >= 0.80 after voxel averaging
+    static constexpr double kMinNormalCos = 0.85;         // <= ~31.8 deg between scan normal and map plane normal
     int size = m_cloud_down_lidar->size();
+    bool has_scan_normals = false;
+    for (int i = 0; i < size; i++)
+    {
+        const PointType &pt = m_cloud_down_lidar->points[i];
+        const double nsq = static_cast<double>(pt.normal_x) * pt.normal_x +
+                           static_cast<double>(pt.normal_y) * pt.normal_y +
+                           static_cast<double>(pt.normal_z) * pt.normal_z;
+        if (nsq > 0.25)
+        {
+            has_scan_normals = true;
+            break;
+        }
+    }
+    const M3D r_wl = state.r_wi * state.r_il;
 #ifdef MP_EN
     omp_set_num_threads(MP_PROC_NUM);
 #pragma omp parallel
@@ -217,10 +250,28 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             if (!m_point_selected_flag[i])
                 continue;
 
+            Eigen::Vector3d scan_normal_w = Eigen::Vector3d::Zero();
+            if (has_scan_normals)
+            {
+                const Eigen::Vector3d scan_normal_b(point_body.normal_x, point_body.normal_y, point_body.normal_z);
+                const double nsq = scan_normal_b.squaredNorm();
+                if (nsq < kMinScanNormalSqNorm)
+                {
+                    m_point_selected_flag[i] = false;
+                    continue;
+                }
+                scan_normal_w = r_wl * (scan_normal_b / std::sqrt(nsq));
+            }
+
             Eigen::Vector4d pabcd;
             m_point_selected_flag[i] = false;
-            if (esti_plane(points_near, 0.1, pabcd))
+            if (esti_plane(points_near, kPlaneFitThresh, pabcd))
             {
+                if (has_scan_normals &&
+                    std::fabs(scan_normal_w.dot(pabcd.head<3>())) < kMinNormalCos)
+                {
+                    continue;
+                }
                 double pd2 = pabcd(0) * point_world_vec(0) + pabcd(1) * point_world_vec(1) + pabcd(2) * point_world_vec(2) + pabcd(3);
                 double s = 1 - 0.9 * std::fabs(pd2) / std::sqrt(point_body_vec.norm());
                 if (s > 0.9)
@@ -253,6 +304,8 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     share_data.valid = true;
     share_data.H.setZero();
     share_data.b.setZero();
+    static constexpr double kCauchyScale = 0.025;
+    static constexpr double kInvCauchyScaleSq = 1.0 / (kCauchyScale * kCauchyScale);
     if (!m_config.esti_il)
     {
         Eigen::Matrix<double, 6, 6> H6 = Eigen::Matrix<double, 6, 6>::Zero();
@@ -264,10 +317,12 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             const PointType &norm_p = m_effect_norm_vec->points[i];
             Eigen::Vector3d laser_p_vec(laser_p.x, laser_p.y, laser_p.z);
             Eigen::Vector3d norm_vec(norm_p.x, norm_p.y, norm_p.z);
+            const double pd2 = static_cast<double>(norm_p.intensity);
+            const double weight = m_config.lidar_cov_inv / (1.0 + pd2 * pd2 * kInvCauchyScaleSq);
             J6.block<1, 3>(0, 0) = -norm_vec.transpose() * state.r_wi * Sophus::SO3d::hat(state.r_il * laser_p_vec + state.t_il);
             J6.block<1, 3>(0, 3) = norm_vec.transpose();
-            H6.noalias() += J6.transpose() * (m_config.lidar_cov_inv * J6);
-            b6.noalias() += J6.transpose() * (m_config.lidar_cov_inv * norm_p.intensity);
+            H6.noalias() += J6.transpose() * (weight * J6);
+            b6.noalias() += J6.transpose() * (weight * pd2);
         }
         share_data.H.block<6, 6>(0, 0) = H6;
         share_data.b.block<6, 1>(0, 0) = b6;
@@ -281,12 +336,14 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             const PointType &norm_p = m_effect_norm_vec->points[i];
             Eigen::Vector3d laser_p_vec(laser_p.x, laser_p.y, laser_p.z);
             Eigen::Vector3d norm_vec(norm_p.x, norm_p.y, norm_p.z);
+            const double pd2 = static_cast<double>(norm_p.intensity);
+            const double weight = m_config.lidar_cov_inv / (1.0 + pd2 * pd2 * kInvCauchyScaleSq);
             J.block<1, 3>(0, 0) = -norm_vec.transpose() * state.r_wi * Sophus::SO3d::hat(state.r_il * laser_p_vec + state.t_il);
             J.block<1, 3>(0, 3) = norm_vec.transpose();
             J.block<1, 3>(0, 6) = -norm_vec.transpose() * state.r_wi * state.r_il * Sophus::SO3d::hat(laser_p_vec);
             J.block<1, 3>(0, 9) = norm_vec.transpose() * state.r_wi;
-            share_data.H.noalias() += J.transpose() * (m_config.lidar_cov_inv * J);
-            share_data.b.noalias() += J.transpose() * (m_config.lidar_cov_inv * norm_p.intensity);
+            share_data.H.noalias() += J.transpose() * (weight * J);
+            share_data.b.noalias() += J.transpose() * (weight * pd2);
         }
     }
 }
