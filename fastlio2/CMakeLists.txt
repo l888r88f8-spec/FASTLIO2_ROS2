@@ -22,6 +22,7 @@ add_definitions(-DMP_PROC_NUM=4)
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
@@ -50,7 +51,7 @@ set(SRC_LIST src/map_builder/commons.cpp
              src/hesai_scan.cpp)
 
 add_executable(lio_node src/lio_node.cpp ${SRC_LIST})
-ament_target_dependencies(lio_node rclcpp std_msgs tf2 tf2_ros nav_msgs sensor_msgs pcl_conversions geometry_msgs)
+ament_target_dependencies(lio_node rclcpp diagnostic_msgs std_msgs tf2 tf2_ros nav_msgs sensor_msgs pcl_conversions geometry_msgs)
 target_link_libraries(lio_node
   Sophus::Sophus
   yaml-cpp

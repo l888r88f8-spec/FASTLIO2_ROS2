@@ -145,6 +145,7 @@ void LidarProcessor::incrCloudMap()
 
 void LidarProcessor::initCloudMap(PointVec &point_vec)
 {
+    m_map_healthy_seen = false;
     if (m_config.map_resolution > 0.0 && !point_vec.empty())
     {
         CloudType::Ptr init_in(new CloudType);
@@ -195,7 +196,21 @@ void LidarProcessor::process(SyncPackage &package)
 
     trimCloudMap();
     m_kf->update();
-    incrCloudMap();
+    if (m_has_obs && m_last_obs.valid &&
+        m_last_obs.effective_points >= 500 &&
+        m_last_obs.effective_ratio >= 0.30 &&
+        m_last_obs.mean_abs_residual_m <= 0.015)
+    {
+        m_map_healthy_seen = true;
+    }
+    const bool scan_noisy = m_map_healthy_seen && m_has_obs &&
+        (!m_last_obs.valid ||
+         m_last_obs.mean_abs_residual_m > 0.085 ||
+         (m_last_obs.effective_ratio < 0.08 && m_last_obs.mean_abs_residual_m > 0.045));
+    if (!scan_noisy)
+    {
+        incrCloudMap();
+    }
 }
 
 void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
@@ -295,9 +310,17 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         m_effect_norm_vec->points[effect_feat_num] = m_norm_vec->points[i];
         effect_feat_num++;
     }
+    ScanObservability obs;
+    obs.scan_points = static_cast<std::size_t>(std::max(0, size));
+    obs.effective_points = static_cast<std::size_t>(std::max(0, effect_feat_num));
+    obs.effective_ratio = (size > 0) ? (static_cast<double>(effect_feat_num) / static_cast<double>(size)) : 0.0;
+    obs.lidar_cov_inv = m_config.lidar_cov_inv;
+
     if (effect_feat_num < 1)
     {
         share_data.valid = false;
+        m_last_obs = obs;
+        m_has_obs = true;
         std::cerr << "NO Effective Points!" << std::endl;
         return;
     }
@@ -306,6 +329,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     share_data.b.setZero();
     static constexpr double kCauchyScale = 0.025;
     static constexpr double kInvCauchyScaleSq = 1.0 / (kCauchyScale * kCauchyScale);
+    double sum_abs_pd2 = 0.0;
     if (!m_config.esti_il)
     {
         Eigen::Matrix<double, 6, 6> H6 = Eigen::Matrix<double, 6, 6>::Zero();
@@ -318,6 +342,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             Eigen::Vector3d laser_p_vec(laser_p.x, laser_p.y, laser_p.z);
             Eigen::Vector3d norm_vec(norm_p.x, norm_p.y, norm_p.z);
             const double pd2 = static_cast<double>(norm_p.intensity);
+            sum_abs_pd2 += std::fabs(pd2);
             const double weight = m_config.lidar_cov_inv / (1.0 + pd2 * pd2 * kInvCauchyScaleSq);
             J6.block<1, 3>(0, 0) = -norm_vec.transpose() * state.r_wi * Sophus::SO3d::hat(state.r_il * laser_p_vec + state.t_il);
             J6.block<1, 3>(0, 3) = norm_vec.transpose();
@@ -337,6 +362,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             Eigen::Vector3d laser_p_vec(laser_p.x, laser_p.y, laser_p.z);
             Eigen::Vector3d norm_vec(norm_p.x, norm_p.y, norm_p.z);
             const double pd2 = static_cast<double>(norm_p.intensity);
+            sum_abs_pd2 += std::fabs(pd2);
             const double weight = m_config.lidar_cov_inv / (1.0 + pd2 * pd2 * kInvCauchyScaleSq);
             J.block<1, 3>(0, 0) = -norm_vec.transpose() * state.r_wi * Sophus::SO3d::hat(state.r_il * laser_p_vec + state.t_il);
             J.block<1, 3>(0, 3) = norm_vec.transpose();
@@ -346,6 +372,36 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             share_data.b.noalias() += J.transpose() * (weight * pd2);
         }
     }
+
+    obs.valid = true;
+    obs.mean_abs_residual_m = sum_abs_pd2 / static_cast<double>(effect_feat_num);
+    obs.H_rot = 0.5 * (share_data.H.block<3, 3>(0, 0) + share_data.H.block<3, 3>(0, 0).transpose());
+    obs.H_trans = 0.5 * (share_data.H.block<3, 3>(3, 3) + share_data.H.block<3, 3>(3, 3).transpose());
+
+    Eigen::SelfAdjointEigenSolver<M3D> eig_t(obs.H_trans);
+    if (eig_t.info() == Eigen::Success)
+    {
+        const V3D evals = eig_t.eigenvalues();
+        obs.lambda_min_trans = std::max(0.0, evals(0));
+        obs.lambda_mid_trans = std::max(0.0, evals(1));
+        obs.lambda_max_trans = std::max(0.0, evals(2));
+        obs.min_eigvec_trans = eig_t.eigenvectors().col(0).normalized();
+    }
+    Eigen::SelfAdjointEigenSolver<M2D> eig_xy(obs.H_trans.block<2, 2>(0, 0));
+    if (eig_xy.info() == Eigen::Success)
+    {
+        const V2D evals_xy = eig_xy.eigenvalues();
+        obs.lambda_min_xy = std::max(0.0, evals_xy(0));
+        obs.lambda_max_xy = std::max(0.0, evals_xy(1));
+        obs.min_eigvec_xy = eig_xy.eigenvectors().col(0).normalized();
+    }
+    Eigen::SelfAdjointEigenSolver<M3D> eig_r(obs.H_rot);
+    if (eig_r.info() == Eigen::Success)
+    {
+        obs.lambda_min_rot = std::max(0.0, eig_r.eigenvalues()(0));
+    }
+    m_last_obs = obs;
+    m_has_obs = true;
 }
 
 CloudType::Ptr LidarProcessor::transformCloud(CloudType::Ptr inp, const M3D &r, const V3D &t)

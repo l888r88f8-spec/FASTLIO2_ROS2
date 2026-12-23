@@ -21,6 +21,7 @@
 #include <pcl_conversions/pcl_conversions.h>
 #include "tf2_ros/transform_broadcaster.h"
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -68,6 +69,8 @@ public:
         m_world_cloud_pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("world_cloud", 10);
         m_path_pub = this->create_publisher<nav_msgs::msg::Path>("lio_path", 10);
         m_odom_pub = this->create_publisher<nav_msgs::msg::Odometry>("lio_odom", 10);
+        m_obs_pub = this->create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
+            "lio_observability", rclcpp::SensorDataQoS().keep_last(5));
         m_tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(*this);
 
         m_state_data.path.poses.clear();
@@ -263,7 +266,109 @@ public:
         odom.twist.twist.linear.x = vel.x();
         odom.twist.twist.linear.y = vel.y();
         odom.twist.twist.linear.z = vel.z();
+
+        // Populate 6x6 pose covariance [x, y, z, rx, ry, rz] from IESKF P ([rot(0..2), trans(3..5)]).
+        const M21D &P = m_kf->P();
+        static constexpr int kMap[6] = {3, 4, 5, 0, 1, 2};
+        for (int r = 0; r < 6; ++r)
+        {
+            for (int c = 0; c < 6; ++c)
+            {
+                const double val = P(kMap[r], kMap[c]);
+                odom.pose.covariance[static_cast<std::size_t>(r * 6 + c)] = std::isfinite(val) ? val : 0.0;
+            }
+        }
         odom_pub->publish(odom);
+    }
+
+    void publishObservability(const double &time)
+    {
+        if (!m_obs_pub || m_obs_pub->get_subscription_count() <= 0)
+            return;
+        const auto lp = m_builder->lidar_processor();
+        if (!lp || !lp->hasObservability())
+            return;
+        const auto &obs = lp->lastObservability();
+        const auto &state = m_kf->x();
+        const M21D &P = m_kf->P();
+
+        const double speed_xy = std::hypot(state.v.x(), state.v.y());
+        V3D drive_dir(1.0, 0.0, 0.0);
+        if (speed_xy > 0.05)
+        {
+            drive_dir = V3D(state.v.x() / speed_xy, state.v.y() / speed_xy, 0.0);
+        }
+        else
+        {
+            const V3D fwd = state.r_wi.col(0);
+            const double fwd_xy = std::hypot(fwd.x(), fwd.y());
+            if (fwd_xy > 1e-6)
+                drive_dir = V3D(fwd.x() / fwd_xy, fwd.y() / fwd_xy, 0.0);
+        }
+        const double dir_obs = std::max(0.0, drive_dir.dot(obs.H_trans * drive_dir));
+        const double scale = std::max(obs.lidar_cov_inv, 1e-9);
+        const double dir_obs_norm = dir_obs / scale;
+        const double lambda_min_xy_norm = obs.lambda_min_xy / scale;
+        const double lambda_min_trans_norm = obs.lambda_min_trans / scale;
+        const double cond_xy = obs.lambda_max_xy / std::max(obs.lambda_min_xy, 1e-9);
+
+        diagnostic_msgs::msg::DiagnosticStatus status;
+        status.name = "fastlio2_observability";
+        status.hardware_id = m_node_config.body_frame;
+        status.level = obs.valid ? diagnostic_msgs::msg::DiagnosticStatus::OK
+                                 : diagnostic_msgs::msg::DiagnosticStatus::WARN;
+        status.message = obs.valid ? "ok" : "no_effective_points";
+
+        auto add_kv = [&status](const char *key, double val) {
+            diagnostic_msgs::msg::KeyValue kv;
+            kv.key = key;
+            kv.value = std::isfinite(val) ? std::to_string(val) : "0";
+            status.values.emplace_back(std::move(kv));
+        };
+        auto add_u64 = [&status](const char *key, std::size_t val) {
+            diagnostic_msgs::msg::KeyValue kv;
+            kv.key = key;
+            kv.value = std::to_string(val);
+            status.values.emplace_back(std::move(kv));
+        };
+
+        add_u64("valid", obs.valid ? 1U : 0U);
+        add_u64("scan_points", obs.scan_points);
+        add_u64("effective_points", obs.effective_points);
+        add_kv("effective_ratio", obs.effective_ratio);
+        add_kv("mean_abs_residual_m", obs.mean_abs_residual_m);
+        add_kv("lidar_cov_inv", obs.lidar_cov_inv);
+        add_kv("lambda_min_trans", obs.lambda_min_trans);
+        add_kv("lambda_mid_trans", obs.lambda_mid_trans);
+        add_kv("lambda_max_trans", obs.lambda_max_trans);
+        add_kv("lambda_min_trans_norm", lambda_min_trans_norm);
+        add_kv("lambda_min_xy", obs.lambda_min_xy);
+        add_kv("lambda_max_xy", obs.lambda_max_xy);
+        add_kv("lambda_min_xy_norm", lambda_min_xy_norm);
+        add_kv("lambda_min_rot", obs.lambda_min_rot);
+        add_kv("cond_xy", cond_xy);
+        add_kv("dir_observability", dir_obs);
+        add_kv("dir_observability_norm", dir_obs_norm);
+        add_kv("speed_xy_mps", speed_xy);
+        add_kv("drive_dir_x", drive_dir.x());
+        add_kv("drive_dir_y", drive_dir.y());
+        add_kv("h_t_xx", obs.H_trans(0, 0));
+        add_kv("h_t_xy", obs.H_trans(0, 1));
+        add_kv("h_t_yy", obs.H_trans(1, 1));
+        add_kv("h_t_zz", obs.H_trans(2, 2));
+        add_kv("min_eigvec_x", obs.min_eigvec_xy.x());
+        add_kv("min_eigvec_y", obs.min_eigvec_xy.y());
+        add_kv("min_eigvec_z", 0.0);
+        add_kv("ieskf_pos_std_x", std::sqrt(std::max(0.0, P(3, 3))));
+        add_kv("ieskf_pos_std_y", std::sqrt(std::max(0.0, P(4, 4))));
+        add_kv("ieskf_pos_std_z", std::sqrt(std::max(0.0, P(5, 5))));
+        add_kv("ieskf_yaw_std_rad", std::sqrt(std::max(0.0, P(2, 2))));
+
+        diagnostic_msgs::msg::DiagnosticArray msg;
+        msg.header.stamp = Utils::getTime(time);
+        msg.header.frame_id = m_node_config.world_frame;
+        msg.status.emplace_back(std::move(status));
+        m_obs_pub->publish(msg);
     }
 
     void publishPath(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub, std::string frame_id, const double &time)
@@ -445,6 +550,7 @@ public:
                 broadCastTF(m_tf_broadcaster, m_node_config.world_frame, m_node_config.body_frame, m_package.cloud_end_time);
 
             publishOdometry(m_odom_pub, m_node_config.world_frame, m_node_config.body_frame, m_package.cloud_end_time);
+            publishObservability(m_package.cloud_end_time);
 
             if (m_body_cloud_pub->get_subscription_count() > 0)
             {
@@ -483,6 +589,7 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_world_cloud_pub;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr m_path_pub;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr m_odom_pub;
+    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr m_obs_pub;
 
     bool m_publish_tf = true;
     double m_lidar_gap_reset_sec = 1.0;

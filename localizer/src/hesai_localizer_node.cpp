@@ -103,6 +103,8 @@ public:
         current_scan_pub_ = create_publisher<Cloud>("current_lidar", 5);
         odometry_pub_ = create_publisher<Odometry>("odometry", 5);
         diagnostics_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", 5);
+        icp_obs_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
+            "icp_observability", rclcpp::SensorDataQoS().keep_last(5));
         initial_pose_sub_ = create_subscription<InitialPose>(
             declare_parameter<std::string>("initial_pose_topic", "/initialpose"), 5,
             [this](const InitialPose &message) {onInitialPose(message);});
@@ -147,6 +149,9 @@ private:
         CloudType::Ptr cloud;
         Eigen::Isometry3d local_from_body;
         Eigen::Isometry3d seed;
+        std::optional<Eigen::Isometry3d> recovery_alt_seed;
+        Eigen::Vector3d drive_dir_map;
+        builtin_interfaces::msg::Time stamp;
         bool is_initial;
         bool is_recovery;
         std::uint64_t generation;
@@ -169,11 +174,13 @@ private:
             initial_base_pose_.reset();
             auto_relocalize_pose_.reset();
             last_valid_map_from_base_.reset();
+            last_valid_map_from_local_.reset();
             map_from_local_.reset();
             last_registration_ = Clock::time_point{};
             tracking_failures_ = 0;
             auto_relocalize_attempts_ = 0;
             last_fitness_.reset();
+            last_obs_.reset();
             ++registration_generation_;
         }
         {
@@ -230,11 +237,13 @@ private:
             std::lock_guard<std::mutex> lock(state_mutex_);
             initial_base_pose_ = pose;
             auto_relocalize_pose_.reset();
+            last_valid_map_from_local_.reset();
             map_from_local_.reset();
             tracking_failures_ = 0;
             auto_relocalize_attempts_ = 0;
             last_registration_ = Clock::time_point{};
             last_fitness_.reset();
+            last_obs_.reset();
             ++registration_generation_;
         }
         {
@@ -288,6 +297,7 @@ private:
                 last_registration_ = Clock::time_point{};
                 tracking_failures_ = 0;
                 last_fitness_.reset();
+                last_obs_.reset();
                 ++registration_generation_;
             }
             {
@@ -314,6 +324,7 @@ private:
 
         std::optional<Eigen::Isometry3d> initial_base_pose;
         std::optional<Eigen::Isometry3d> auto_relocalize_pose;
+        std::optional<Eigen::Isometry3d> last_valid_map_from_local;
         std::optional<Eigen::Isometry3d> map_from_local;
         Clock::time_point last_registration{};
         int auto_relocalize_attempts = 0;
@@ -338,6 +349,7 @@ private:
             }
             initial_base_pose = initial_base_pose_;
             auto_relocalize_pose = auto_relocalize_pose_;
+            last_valid_map_from_local = last_valid_map_from_local_;
             map_from_local = map_from_local_;
             last_registration = last_registration_;
             auto_relocalize_attempts = auto_relocalize_attempts_;
@@ -379,12 +391,33 @@ private:
                                                    ? (*initial_base_pose * *base_from_body_)
                                                    : (is_recovery ? (*auto_relocalize_pose * *base_from_body_)
                                                                   : (*map_from_local * *local_from_body));
+                std::optional<Eigen::Isometry3d> recovery_alt_seed;
+                if (is_recovery && last_valid_map_from_local)
+                    recovery_alt_seed = (*last_valid_map_from_local) * (*local_from_body);
+                Eigen::Vector3d drive_dir_map(1.0, 0.0, 0.0);
+                {
+                    const Eigen::Isometry3d seed_base = seed * base_from_body_->inverse();
+                    const Eigen::Vector3d fwd = seed_base.linear().col(0);
+                    const double fwd_xy = std::hypot(fwd.x(), fwd.y());
+                    if (fwd_xy > 1e-6)
+                        drive_dir_map = Eigen::Vector3d(fwd.x() / fwd_xy, fwd.y() / fwd_xy, 0.0);
+                    if (map_from_local)
+                    {
+                        const Eigen::Vector3d v_body(odom.twist.twist.linear.x, odom.twist.twist.linear.y, odom.twist.twist.linear.z);
+                        const Eigen::Vector3d v_map = seed.linear() * v_body;
+                        const double speed_xy = std::hypot(v_map.x(), v_map.y());
+                        if (speed_xy > 0.05)
+                            drive_dir_map = Eigen::Vector3d(v_map.x() / speed_xy, v_map.y() / speed_xy, 0.0);
+                    }
+                }
                 bool enqueued = false;
                 {
                     std::lock_guard<std::mutex> lock(worker_mutex_);
                     if (!registration_busy_ && !pending_job_.has_value())
                     {
-                        pending_job_ = RegistrationJob{cloud, *local_from_body, seed, is_initial, is_recovery, generation};
+                        pending_job_ = RegistrationJob{
+                            cloud, *local_from_body, seed, recovery_alt_seed, drive_dir_map, scan.header.stamp,
+                            is_initial, is_recovery, generation};
                         registration_busy_ = true;
                         enqueued = true;
                     }
@@ -408,7 +441,10 @@ private:
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (generation == registration_generation_ && map_from_local_)
+            {
                 last_valid_map_from_base_ = map_from_base;
+                last_valid_map_from_local_ = map_from_local_;
+            }
         }
         if (current_scan_pub_->get_subscription_count() > 0)
         {
@@ -437,8 +473,22 @@ private:
 
             M4F estimate = job->seed.matrix().cast<float>();
             double fitness = 0.0;
+            ICPObservability obs;
             localizer_->setInput(job->cloud);
-            bool aligned = localizer_->align(estimate, &fitness);
+            bool aligned = localizer_->align(estimate, &fitness, &obs);
+            if (!aligned && job->is_recovery && job->recovery_alt_seed)
+            {
+                M4F try_est = job->recovery_alt_seed->matrix().cast<float>();
+                double try_fit = 0.0;
+                ICPObservability try_obs;
+                if (localizer_->align(try_est, &try_fit, &try_obs))
+                {
+                    estimate = try_est;
+                    fitness = try_fit;
+                    obs = try_obs;
+                    aligned = true;
+                }
+            }
             if (!aligned && job->is_recovery)
             {
                 static constexpr double kYawOffsets[] = {0.35, -0.35, 0.7854, -0.7854};
@@ -449,21 +499,52 @@ private:
                                          candidate.linear();
                     M4F try_est = candidate.matrix().cast<float>();
                     double try_fit = 0.0;
-                    if (localizer_->align(try_est, &try_fit))
+                    ICPObservability try_obs;
+                    if (localizer_->align(try_est, &try_fit, &try_obs))
                     {
                         estimate = try_est;
                         fitness = try_fit;
+                        obs = try_obs;
                         aligned = true;
                         break;
                     }
                 }
+                if (!aligned)
+                {
+                    static constexpr double kXyOffsets[][2] = {
+                        {1.5, 0.0}, {-1.5, 0.0}, {0.0, 1.5}, {0.0, -1.5},
+                        {2.5, 0.0}, {-2.5, 0.0}, {1.5, 1.5}, {-1.5, -1.5},
+                    };
+                    for (const auto &dxy : kXyOffsets)
+                    {
+                        Eigen::Isometry3d candidate = job->seed;
+                        candidate.translation().x() += dxy[0];
+                        candidate.translation().y() += dxy[1];
+                        M4F try_est = candidate.matrix().cast<float>();
+                        double try_fit = 0.0;
+                        ICPObservability try_obs;
+                        if (localizer_->align(try_est, &try_fit, &try_obs))
+                        {
+                            estimate = try_est;
+                            fitness = try_fit;
+                            obs = try_obs;
+                            aligned = true;
+                            break;
+                        }
+                    }
+                }
             }
             const auto finished = Clock::now();
+            int current_failures = 0;
+            bool should_publish_obs = false;
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 if (job->generation == registration_generation_)
                 {
                     last_registration_ = finished;
+                    last_obs_ = obs;
+                    last_drive_dir_map_ = job->drive_dir_map;
+                    should_publish_obs = true;
                     if (!aligned)
                     {
                         if (job->is_recovery)
@@ -504,8 +585,11 @@ private:
                         last_fitness_ = fitness;
                         tracking_failures_ = 0;
                     }
+                    current_failures = tracking_failures_;
                 }
             }
+            if (should_publish_obs)
+                publishIcpObservability(job->stamp, obs, job->drive_dir_map, current_failures);
             {
                 std::lock_guard<std::mutex> lock(worker_mutex_);
                 registration_busy_ = false;
@@ -540,8 +624,115 @@ private:
         odometry.header = transform.header;
         odometry.child_frame_id = base_frame_;
         odometry.pose.pose = tf2::toMsg(map_from_base);
+        {
+            std::optional<ICPObservability> obs;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                obs = last_obs_;
+            }
+            double var_xy = 0.04;
+            double var_z = 0.04;
+            double var_yaw = 0.01;
+            if (obs && obs->valid_info && obs->aligned)
+            {
+                const double floor_xy = std::max(0.0025, 0.5 * std::max(0.0, obs->fitness_m2));
+                const Eigen::Matrix2d H_xy = obs->H_trans.block<2, 2>(0, 0) + Eigen::Matrix2d::Identity() * 1.0;
+                const Eigen::Matrix2d cov_xy = H_xy.inverse();
+                odometry.pose.covariance[0] = std::clamp(cov_xy(0, 0) + floor_xy, floor_xy, 4.0);
+                odometry.pose.covariance[1] = std::clamp(cov_xy(0, 1), -2.0, 2.0);
+                odometry.pose.covariance[6] = std::clamp(cov_xy(1, 0), -2.0, 2.0);
+                odometry.pose.covariance[7] = std::clamp(cov_xy(1, 1) + floor_xy, floor_xy, 4.0);
+                var_z = std::clamp(1.0 / std::max(obs->H_trans(2, 2), 1.0) + floor_xy, floor_xy, 4.0);
+                var_yaw = std::clamp(1.0 / std::max(obs->H_rot(2, 2), 1.0) + 0.0025, 0.0025, 1.0);
+                odometry.pose.covariance[14] = var_z;
+                odometry.pose.covariance[21] = 0.005;
+                odometry.pose.covariance[28] = 0.005;
+                odometry.pose.covariance[35] = var_yaw;
+            }
+            else
+            {
+                odometry.pose.covariance[0] = var_xy;
+                odometry.pose.covariance[7] = var_xy;
+                odometry.pose.covariance[14] = var_z;
+                odometry.pose.covariance[21] = 0.01;
+                odometry.pose.covariance[28] = 0.01;
+                odometry.pose.covariance[35] = var_yaw;
+            }
+        }
         odometry_pub_->publish(odometry);
         return true;
+    }
+
+    void publishIcpObservability(
+        const builtin_interfaces::msg::Time &stamp,
+        const ICPObservability &obs,
+        const Eigen::Vector3d &drive_dir_map,
+        int tracking_failures)
+    {
+        if (!icp_obs_pub_ || icp_obs_pub_->get_subscription_count() <= 0)
+            return;
+        const double scale = std::max(obs.info_weight_scale, 1e-9);
+        const double dir_obs = obs.valid_info ? std::max(0.0, drive_dir_map.dot(obs.H_trans * drive_dir_map)) : 0.0;
+        const double dir_obs_norm = dir_obs / scale;
+        const double lambda_min_xy_norm = obs.lambda_min_xy / scale;
+        const double lambda_min_trans_norm = obs.lambda_min_trans / scale;
+        const double cond_xy = obs.lambda_max_xy / std::max(obs.lambda_min_xy, 1e-9);
+
+        diagnostic_msgs::msg::DiagnosticStatus status;
+        status.name = "hesai_icp_observability";
+        status.hardware_id = base_frame_;
+        status.level = (obs.aligned && obs.valid_info)
+                           ? diagnostic_msgs::msg::DiagnosticStatus::OK
+                           : diagnostic_msgs::msg::DiagnosticStatus::WARN;
+        status.message = obs.aligned ? "aligned" : "registration_failed";
+
+        auto add_kv = [&status](const char *key, double val) {
+            diagnostic_msgs::msg::KeyValue kv;
+            kv.key = key;
+            kv.value = std::isfinite(val) ? std::to_string(val) : "0";
+            status.values.emplace_back(std::move(kv));
+        };
+        auto add_u64 = [&status](const char *key, std::size_t val) {
+            diagnostic_msgs::msg::KeyValue kv;
+            kv.key = key;
+            kv.value = std::to_string(val);
+            status.values.emplace_back(std::move(kv));
+        };
+
+        add_u64("aligned", obs.aligned ? 1U : 0U);
+        add_u64("valid_info", obs.valid_info ? 1U : 0U);
+        add_kv("registration_fitness_m2", obs.fitness_m2);
+        add_u64("source_points", obs.source_points);
+        add_u64("inlier_count", obs.inlier_count);
+        add_u64("normal_inlier_count", obs.normal_inlier_count);
+        add_kv("inlier_ratio", obs.inlier_ratio);
+        add_kv("mean_abs_p2pl_residual_m", obs.mean_abs_p2pl_residual_m);
+        add_kv("info_weight_scale", obs.info_weight_scale);
+        add_kv("lambda_min_trans", obs.lambda_min_trans);
+        add_kv("lambda_mid_trans", obs.lambda_mid_trans);
+        add_kv("lambda_max_trans", obs.lambda_max_trans);
+        add_kv("lambda_min_trans_norm", lambda_min_trans_norm);
+        add_kv("lambda_min_xy", obs.lambda_min_xy);
+        add_kv("lambda_max_xy", obs.lambda_max_xy);
+        add_kv("lambda_min_xy_norm", lambda_min_xy_norm);
+        add_kv("lambda_min_rot", obs.lambda_min_rot);
+        add_kv("cond_xy", cond_xy);
+        add_kv("dir_observability", dir_obs);
+        add_kv("dir_observability_norm", dir_obs_norm);
+        add_kv("h_t_xx", obs.H_trans(0, 0));
+        add_kv("h_t_xy", obs.H_trans(0, 1));
+        add_kv("h_t_yy", obs.H_trans(1, 1));
+        add_kv("h_t_zz", obs.H_trans(2, 2));
+        add_kv("min_eigvec_x", obs.min_eigvec_xy.x());
+        add_kv("min_eigvec_y", obs.min_eigvec_xy.y());
+        add_kv("min_eigvec_z", 0.0);
+        add_kv("tracking_failures", static_cast<double>(tracking_failures));
+
+        diagnostic_msgs::msg::DiagnosticArray msg;
+        msg.header.stamp = stamp;
+        msg.header.frame_id = map_frame_;
+        msg.status.emplace_back(std::move(status));
+        icp_obs_pub_->publish(msg);
     }
 
     void publishScan(const CloudType &cloud, const builtin_interfaces::msg::Time &stamp,
@@ -563,6 +754,8 @@ private:
         bool has_map_from_local = false;
         int tracking_failures = 0;
         std::optional<double> last_fitness;
+        std::optional<ICPObservability> last_obs;
+        Eigen::Vector3d last_drive_dir_map(1.0, 0.0, 0.0);
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             has_initial = initial_base_pose_.has_value();
@@ -570,6 +763,8 @@ private:
             has_map_from_local = map_from_local_.has_value();
             tracking_failures = tracking_failures_;
             last_fitness = last_fitness_;
+            last_obs = last_obs_;
+            last_drive_dir_map = last_drive_dir_map_;
         }
 
         diagnostic_msgs::msg::DiagnosticStatus status;
@@ -611,6 +806,21 @@ private:
             value.value = std::to_string(*last_fitness);
             status.values.emplace_back(std::move(value));
         }
+        if (last_obs && last_obs->valid_info)
+        {
+            const double scale = std::max(last_obs->info_weight_scale, 1e-9);
+            const double dir_obs_norm = std::max(0.0, last_drive_dir_map.dot(last_obs->H_trans * last_drive_dir_map)) / scale;
+            auto append_kv = [&status](const char *key, double v) {
+                diagnostic_msgs::msg::KeyValue kv;
+                kv.key = key;
+                kv.value = std::isfinite(v) ? std::to_string(v) : "0";
+                status.values.emplace_back(std::move(kv));
+            };
+            append_kv("icp_lambda_min_xy_norm", last_obs->lambda_min_xy / scale);
+            append_kv("icp_dir_observability_norm", dir_obs_norm);
+            append_kv("icp_inlier_ratio", last_obs->inlier_ratio);
+            append_kv("tracking_failures", static_cast<double>(tracking_failures));
+        }
         diagnostic_msgs::msg::DiagnosticArray message;
         message.header.stamp = now();
         message.status.emplace_back(std::move(status));
@@ -621,9 +831,11 @@ private:
     Eigen::Isometry3d body_from_lidar_;
     std::mutex state_mutex_;
     std::optional<Eigen::Isometry3d> base_from_body_, initial_base_pose_, auto_relocalize_pose_,
-        last_valid_map_from_base_, map_from_local_, last_local_from_body_;
+        last_valid_map_from_base_, last_valid_map_from_local_, map_from_local_, last_local_from_body_;
     std::optional<rclcpp::Time> last_scan_stamp_;
     std::optional<double> last_fitness_;
+    std::optional<ICPObservability> last_obs_;
+    Eigen::Vector3d last_drive_dir_map_{1.0, 0.0, 0.0};
     Clock::time_point last_registration_{}, last_scan_receipt_{};
     std::chrono::duration<double> registration_period_, scan_timeout_;
     bool auto_relocalize_on_loss_ = true;
@@ -648,7 +860,7 @@ private:
     rclcpp::Subscription<InitialPose>::SharedPtr initial_pose_sub_;
     rclcpp::Publisher<Cloud>::SharedPtr global_map_pub_, current_scan_pub_;
     rclcpp::Publisher<Odometry>::SharedPtr odometry_pub_;
-    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_pub_;
+    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_pub_, icp_obs_pub_;
     rclcpp::TimerBase::SharedPtr diagnostics_timer_;
     std::atomic_bool clock_rewound_{false};
     rclcpp::JumpHandler::SharedPtr clock_jump_;

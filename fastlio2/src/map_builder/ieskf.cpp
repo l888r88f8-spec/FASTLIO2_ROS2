@@ -111,6 +111,9 @@ void IESKF::update()
             break;
     }
 
+    if (shared_data.iter_num == 0)
+        return;
+
     M21D L = M21D::Identity();
     // L.block<3, 3>(0, 0) = JrInv(delta.segment<3>(0));
     // L.block<3, 3>(6, 6) = JrInv(delta.segment<3>(6));
