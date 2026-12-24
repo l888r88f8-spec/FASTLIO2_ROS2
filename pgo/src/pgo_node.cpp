@@ -1,6 +1,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/point.hpp>
@@ -119,6 +120,21 @@ public:
             if (m_robot_id.empty())
                 m_robot_id = "robot";
         }
+        const std::string pause_topic = declare_parameter<std::string>(
+            "mapping_write_pause_topic", "/" + m_robot_id + "/coop/mapping_write_pause");
+        m_write_pause_sub = this->create_subscription<std_msgs::msg::Bool>(
+            pause_topic, rclcpp::QoS(1).reliable().transient_local(),
+            [this](const std_msgs::msg::Bool::ConstSharedPtr &msg) {
+                const bool prev = m_mapping_write_paused.exchange(msg->data);
+                if (prev != msg->data)
+                {
+                    RCLCPP_INFO(
+                        this->get_logger(),
+                        "E03 online mapping write-pause %s (robot=%s)",
+                        msg->data ? "ENABLED (skipping degraded keyframes)" : "RELEASED (resuming keyframe writes)",
+                        m_robot_id.c_str());
+                }
+            });
         m_submap_max_keyframes = static_cast<std::size_t>(
             std::max<std::int64_t>(2, declare_parameter<std::int64_t>("submap_max_keyframes", 8)));
         m_submap_max_distance = std::max(0.5, declare_parameter<double>("submap_max_distance", 3.0));
@@ -474,26 +490,35 @@ public:
 
             if (has_work)
             {
-                std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
-                if (m_pgo->addKeyPose(cp))
+                if (m_mapping_write_paused.load())
                 {
-                    m_pgo->searchForLoopPairs();
-                    m_pgo->smoothAndUpdate();
-                    builtin_interfaces::msg::Time cur_time;
-                    cur_time.sec = cp.pose.sec;
-                    cur_time.nanosec = cp.pose.nsec;
-                    // Publish updated /pgo/map_path BEFORE switching m_cached_offset_r/t
-                    // so downstream submap mappers never fuse post-loop-closure scans
-                    // into pre-loop-closure submap anchors.
-                    if (m_ring_plane)
-                        publishMapPathLocked(cur_time);
+                    RCLCPP_INFO_THROTTLE(
+                        this->get_logger(), *this->get_clock(), 3000,
+                        "Skipping PGO keyframe write while mapping_write_pause is active");
+                }
+                else
+                {
+                    std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
+                    if (m_pgo->addKeyPose(cp))
                     {
-                        std::lock_guard<std::mutex> off_lock(m_offset_mutex);
-                        m_cached_offset_r = m_pgo->offsetR();
-                        m_cached_offset_t = m_pgo->offsetT();
+                        m_pgo->searchForLoopPairs();
+                        m_pgo->smoothAndUpdate();
+                        builtin_interfaces::msg::Time cur_time;
+                        cur_time.sec = cp.pose.sec;
+                        cur_time.nanosec = cp.pose.nsec;
+                        // Publish updated /pgo/map_path BEFORE switching m_cached_offset_r/t
+                        // so downstream submap mappers never fuse post-loop-closure scans
+                        // into pre-loop-closure submap anchors.
+                        if (m_ring_plane)
+                            publishMapPathLocked(cur_time);
+                        {
+                            std::lock_guard<std::mutex> off_lock(m_offset_mutex);
+                            m_cached_offset_r = m_pgo->offsetR();
+                            m_cached_offset_t = m_pgo->offsetT();
+                        }
+                        publishLoopMarkers(cur_time);
+                        maybePublishSubmapLocked(cur_time);
                     }
-                    publishLoopMarkers(cur_time);
-                    maybePublishSubmapLocked(cur_time);
                 }
             }
 
@@ -1000,6 +1025,8 @@ private:
     std::unique_ptr<tf2_ros::Buffer> m_tf_buffer;
     std::unique_ptr<tf2_ros::TransformListener> m_tf_listener;
     std::atomic_bool m_clock_rewound{false};
+    std::atomic_bool m_mapping_write_paused{false};
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr m_write_pause_sub;
     rclcpp::JumpHandler::SharedPtr m_clock_jump;
     rclcpp::Service<SaveMapOptions>::SharedPtr m_save_options;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr m_loop_marker_pub;
