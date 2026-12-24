@@ -47,7 +47,7 @@ ament_target_dependencies(localizer_node rclcpp std_msgs sensor_msgs nav_msgs me
 target_link_libraries(localizer_node localizer_icp yaml-cpp)
 
 add_executable(hesai_localizer_node src/hesai_localizer_node.cpp)
-ament_target_dependencies(hesai_localizer_node rclcpp diagnostic_msgs sensor_msgs nav_msgs
+ament_target_dependencies(hesai_localizer_node rclcpp diagnostic_msgs std_msgs sensor_msgs nav_msgs
   message_filters pcl_conversions tf2_ros tf2_eigen geometry_msgs)
 target_link_libraries(hesai_localizer_node localizer_icp yaml-cpp)
 

@@ -19,6 +19,7 @@
 #include <pcl_conversions/pcl_conversions.h>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_broadcaster.h>
@@ -80,6 +81,8 @@ public:
         scan_timeout_ = std::chrono::duration<double>(declare_parameter<double>("scan_timeout_s", 1.5));
         failure_limit_ = declare_parameter<int>("tracking_failure_limit", 3);
         auto_relocalize_on_loss_ = declare_parameter<bool>("auto_relocalize_on_loss", true);
+        use_coop_fused_tf_ = declare_parameter<bool>("use_coop_fused_tf", true);
+        coop_fused_max_age_s_ = declare_parameter<double>("coop_fused_max_age_s", 0.6);
         lio_jump_translation_m_ = declare_parameter<double>("lio_jump_translation_m", 1.5);
         lio_jump_yaw_rad_ = declare_parameter<double>("lio_jump_yaw_rad", 0.7854);
         if (!std::isfinite(frequency) || frequency <= 0 || !std::isfinite(scan_timeout_.count()) ||
@@ -108,6 +111,41 @@ public:
         initial_pose_sub_ = create_subscription<InitialPose>(
             declare_parameter<std::string>("initial_pose_topic", "/initialpose"), 5,
             [this](const InitialPose &message) {onInitialPose(message);});
+
+        std::string robot_prefix;
+        const auto slash_pos = base_frame_.find('/');
+        if (slash_pos != std::string::npos && slash_pos > 0)
+            robot_prefix = "/" + base_frame_.substr(0, slash_pos);
+        const auto coop_fused_topic = declare_parameter<std::string>(
+            "coop_fused_odom_topic", robot_prefix + "/coop/fused_odom");
+        const auto coop_active_topic = declare_parameter<std::string>(
+            "coop_fusion_active_topic", robot_prefix + "/coop/fusion_active");
+        if (use_coop_fused_tf_ && !coop_fused_topic.empty() && !coop_active_topic.empty())
+        {
+            coop_fused_sub_ = create_subscription<Odometry>(
+                coop_fused_topic, rclcpp::SensorDataQoS().keep_last(5),
+                [this](const Odometry::ConstSharedPtr &msg) {
+                    const auto tf_opt = poseTransform(msg->pose.pose);
+                    if (!tf_opt)
+                        return;
+                    const double var_x = msg->pose.covariance[0];
+                    const double var_y = msg->pose.covariance[7];
+                    if (std::isfinite(var_x) && std::isfinite(var_y) && std::max(var_x, var_y) > 4.0)
+                        return;
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    coop_fused_pose_ = *tf_opt;
+                    coop_fused_stamp_ = msg->header.stamp;
+                    coop_fused_rx_ = Clock::now();
+                });
+            coop_active_sub_ = create_subscription<std_msgs::msg::Bool>(
+                coop_active_topic, rclcpp::QoS(1).reliable().transient_local(),
+                [this](const std_msgs::msg::Bool::ConstSharedPtr &msg) {
+                    coop_fusion_active_.store(msg->data);
+                });
+            coop_tf_timer_ = create_wall_timer(
+                std::chrono::milliseconds(100),
+                [this] {publishCoopFusedTfFallback();});
+        }
 
         const auto qos = rclcpp::QoS(10).get_rmw_qos_profile();
         cloud_sub_.subscribe(this, "body_cloud", qos);
@@ -176,6 +214,8 @@ private:
             last_valid_map_from_base_.reset();
             last_valid_map_from_local_.reset();
             map_from_local_.reset();
+            coop_fused_pose_.reset();
+            coop_fused_rx_ = Clock::time_point{};
             last_registration_ = Clock::time_point{};
             tracking_failures_ = 0;
             auto_relocalize_attempts_ = 0;
@@ -597,16 +637,96 @@ private:
         }
     }
 
+    Eigen::Isometry3d resolveTfPose(const Eigen::Isometry3d &raw_map_from_base)
+    {
+        if (!use_coop_fused_tf_ || !coop_fusion_active_.load())
+            return raw_map_from_base;
+        std::optional<Eigen::Isometry3d> fused;
+        Clock::time_point rx{};
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            fused = coop_fused_pose_;
+            rx = coop_fused_rx_;
+        }
+        if (!fused || rx == Clock::time_point{})
+            return raw_map_from_base;
+        const double age_s = std::chrono::duration<double>(Clock::now() - rx).count();
+        if (age_s > coop_fused_max_age_s_)
+            return raw_map_from_base;
+        // Use CI-fused (x, y, yaw) for navigation TF while preserving raw z / roll / pitch
+        Eigen::Isometry3d out = raw_map_from_base;
+        out.translation().x() = fused->translation().x();
+        out.translation().y() = fused->translation().y();
+        const double fused_yaw = std::atan2(fused->linear()(1, 0), fused->linear()(0, 0));
+        const double raw_yaw = std::atan2(raw_map_from_base.linear()(1, 0), raw_map_from_base.linear()(0, 0));
+        const double dyaw = std::atan2(std::sin(fused_yaw - raw_yaw), std::cos(fused_yaw - raw_yaw));
+        out.linear() = Eigen::AngleAxisd(dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() * raw_map_from_base.linear();
+        return out;
+    }
+
+    void publishCoopFusedTfFallback()
+    {
+        if (!use_coop_fused_tf_ || !coop_fusion_active_.load())
+            return;
+        const auto now_mono = Clock::now();
+        // Only take over TF broadcasting during hard LiDAR dropout (> 0.25s without scan)
+        if (last_scan_receipt_ != Clock::time_point{} &&
+            std::chrono::duration<double>(now_mono - last_scan_receipt_).count() < 0.25)
+        {
+            return;
+        }
+        std::optional<Eigen::Isometry3d> fused;
+        std::optional<Eigen::Isometry3d> ref_base;
+        builtin_interfaces::msg::Time fused_stamp{};
+        Clock::time_point rx{};
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            fused = coop_fused_pose_;
+            fused_stamp = coop_fused_stamp_;
+            rx = coop_fused_rx_;
+            ref_base = last_valid_map_from_base_;
+        }
+        if (!fused || rx == Clock::time_point{})
+            return;
+        if (std::chrono::duration<double>(now_mono - rx).count() > coop_fused_max_age_s_)
+            return;
+        Eigen::Isometry3d tf_pose = *fused;
+        if (ref_base)
+            tf_pose.translation().z() = ref_base->translation().z();
+        Eigen::Isometry3d map_from_parent = tf_pose;
+        if (!odom_frame_.empty())
+        {
+            try
+            {
+                const auto odom_from_base = tf_buffer_->lookupTransform(
+                    odom_frame_, base_frame_, tf2::TimePointZero);
+                map_from_parent = tf_pose * tf2::transformToEigen(odom_from_base).inverse();
+            }
+            catch (const tf2::TransformException &)
+            {
+                return;
+            }
+        }
+        auto transform = tf2::eigenToTransform(map_from_parent);
+        transform.header.stamp = (fused_stamp.sec > 0 || fused_stamp.nanosec > 0)
+            ? fused_stamp
+            : builtin_interfaces::msg::Time(now());
+        transform.header.frame_id = map_frame_;
+        transform.child_frame_id = odom_frame_.empty() ? base_frame_ : odom_frame_;
+        tf_broadcaster_->sendTransform(transform);
+    }
+
     bool publishPose(const builtin_interfaces::msg::Time &stamp, const Eigen::Isometry3d &map_from_base)
     {
-        Eigen::Isometry3d map_from_parent = map_from_base;
+        const Eigen::Isometry3d tf_map_from_base = resolveTfPose(map_from_base);
+        Eigen::Isometry3d map_from_parent = tf_map_from_base;
         if (!odom_frame_.empty())
         {
             try
             {
                 const auto odom_from_base = tf_buffer_->lookupTransform(
                     odom_frame_, base_frame_, rclcpp::Time(stamp, get_clock()->get_clock_type()));
-                map_from_parent = map_from_base * tf2::transformToEigen(odom_from_base).inverse();
+                map_from_parent = tf_map_from_base * tf2::transformToEigen(odom_from_base).inverse();
             }
             catch (const tf2::TransformException &error)
             {
@@ -839,6 +959,12 @@ private:
     Clock::time_point last_registration_{}, last_scan_receipt_{};
     std::chrono::duration<double> registration_period_, scan_timeout_;
     bool auto_relocalize_on_loss_ = true;
+    bool use_coop_fused_tf_ = true;
+    double coop_fused_max_age_s_ = 0.6;
+    std::atomic_bool coop_fusion_active_{false};
+    std::optional<Eigen::Isometry3d> coop_fused_pose_;
+    builtin_interfaces::msg::Time coop_fused_stamp_{};
+    Clock::time_point coop_fused_rx_{};
     double lio_jump_translation_m_ = 1.5;
     double lio_jump_yaw_rad_ = 0.7854;
     int failure_limit_, tracking_failures_ = 0;
@@ -858,6 +984,9 @@ private:
     message_filters::Subscriber<Odometry> odom_sub_;
     std::unique_ptr<message_filters::TimeSynchronizer<Cloud, Odometry>> synchronizer_;
     rclcpp::Subscription<InitialPose>::SharedPtr initial_pose_sub_;
+    rclcpp::Subscription<Odometry>::SharedPtr coop_fused_sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr coop_active_sub_;
+    rclcpp::TimerBase::SharedPtr coop_tf_timer_;
     rclcpp::Publisher<Cloud>::SharedPtr global_map_pub_, current_scan_pub_;
     rclcpp::Publisher<Odometry>::SharedPtr odometry_pub_;
     rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_pub_, icp_obs_pub_;
