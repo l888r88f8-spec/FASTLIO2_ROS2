@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -284,6 +285,8 @@ public:
         m_robots = declare_parameter<std::vector<std::string>>(
             "robots", std::vector<std::string>{"diff_drive", "ackermann"});
         m_anchor_robot = declare_parameter<std::string>("anchor_robot", "diff_drive");
+        m_dynamic_anchor_enabled = declare_parameter<bool>("dynamic_anchor_enabled", true);
+        m_effective_anchor = m_anchor_robot;
         m_map_voxel_size = static_cast<float>(std::max(0.03, declare_parameter<double>("map_voxel_size", 0.12)));
         m_ground_voxel_size = static_cast<float>(std::max(0.03, declare_parameter<double>("ground_voxel_size", 0.10)));
         m_obstacle_ground_clearance = declare_parameter<double>("obstacle_ground_clearance_m", 0.16);
@@ -350,6 +353,7 @@ public:
             const Eigen::Isometry3d T_init = xyzrpyToIsometry(init_vec);
             m_initial_poses[r] = T_init;
             m_map_from_local_tf[r] = T_init;
+            m_seen_odom.try_emplace(r, false);
             m_last_inter_loop_submap[r] = -1000;
             RCLCPP_INFO(get_logger(),
                         "Registered robot '%s' (sym='%c', anchor=%s): init_map_from_local=(%.3f, %.3f, %.3f)",
@@ -400,6 +404,7 @@ public:
                         msg->pose.pose.position.z);
                     if (!p.allFinite())
                         return;
+                    m_seen_odom.at(r).store(true, std::memory_order_relaxed);
                     std::lock_guard<std::mutex> lock(m_odom_mutex);
                     auto &hist = m_odom_history[r];
                     if (hist.empty() ||
@@ -436,16 +441,67 @@ public:
     }
 
 private:
+    bool isRobotPresentOutsideGraph(const std::string &robot) const
+    {
+        auto seen_it = m_seen_odom.find(robot);
+        if (seen_it != m_seen_odom.end() && seen_it->second.load(std::memory_order_relaxed))
+            return true;
+        return count_publishers("/" + robot + "/pgo/submap") > 0 ||
+               count_publishers("/" + robot + "/pgo/base_odom") > 0;
+    }
+
+    std::pair<std::string, Eigen::Isometry3d> resolveAnchorAndShift(
+        const std::set<std::string> &present_robots,
+        const std::string &preferred_if_anchor_absent) const
+    {
+        if (!m_dynamic_anchor_enabled ||
+            present_robots.empty() ||
+            present_robots.count(m_anchor_robot) > 0)
+        {
+            return {m_anchor_robot, Eigen::Isometry3d::Identity()};
+        }
+        std::string chosen = preferred_if_anchor_absent;
+        if (chosen.empty() || m_initial_poses.find(chosen) == m_initial_poses.end())
+        {
+            chosen.clear();
+            for (const auto &r : m_robots)
+            {
+                if (present_robots.count(r) > 0 && m_initial_poses.count(r) > 0)
+                {
+                    chosen = r;
+                    break;
+                }
+            }
+        }
+        if (chosen.empty())
+            return {m_anchor_robot, Eigen::Isometry3d::Identity()};
+        return {chosen, m_initial_poses.at(chosen).inverse()};
+    }
+
     void publishMapToLocalTFs()
     {
+        Eigen::Isometry3d pre_lock_shift = Eigen::Isometry3d::Identity();
+        if (!m_anchor_locked.load(std::memory_order_acquire) && m_dynamic_anchor_enabled)
+        {
+            std::set<std::string> present;
+            for (const auto &r : m_robots)
+            {
+                if (isRobotPresentOutsideGraph(r))
+                    present.insert(r);
+            }
+            pre_lock_shift = resolveAnchorAndShift(present, "").second;
+        }
+
         std::vector<geometry_msgs::msg::TransformStamped> tfs;
         const auto stamp = now();
         {
             std::lock_guard<std::mutex> lock(m_tf_mutex);
+            const bool locked = m_anchor_locked.load(std::memory_order_acquire);
             tfs.reserve(m_map_from_local_tf.size());
             for (const auto &[robot, T] : m_map_from_local_tf)
             {
-                auto msg = tf2::eigenToTransform(T);
+                const Eigen::Isometry3d T_out = locked ? T : (pre_lock_shift * T);
+                auto msg = tf2::eigenToTransform(T_out);
                 msg.header.stamp = stamp;
                 msg.header.frame_id = m_global_frame;
                 msg.child_frame_id = robot + "/map_local";
@@ -493,6 +549,17 @@ private:
 
     void processSubmap(const interface::msg::LocalSubmap &msg)
     {
+        std::set<std::string> present_snapshot;
+        if (!m_anchor_locked.load(std::memory_order_acquire))
+        {
+            for (const auto &r : m_robots)
+            {
+                if (isRobotPresentOutsideGraph(r))
+                    present_snapshot.insert(r);
+            }
+            present_snapshot.insert(msg.robot_id);
+        }
+
         std::lock_guard<std::mutex> lock(m_graph_mutex);
         const std::string &robot = msg.robot_id;
         auto sym_it = m_robot_chars.find(robot);
@@ -500,6 +567,30 @@ private:
         {
             RCLCPP_WARN(get_logger(), "Ignoring submap from unregistered robot '%s'", robot.c_str());
             return;
+        }
+        if (!m_anchor_locked.load(std::memory_order_acquire))
+        {
+            for (const auto &[r, rmap] : m_submaps)
+            {
+                if (!rmap.empty())
+                    present_snapshot.insert(r);
+            }
+            const auto [eff_anchor, shift] = resolveAnchorAndShift(present_snapshot, robot);
+            m_effective_anchor = eff_anchor;
+            m_origin_shift = shift;
+            {
+                std::lock_guard<std::mutex> tf_lock(m_tf_mutex);
+                for (const auto &r : m_robots)
+                    m_map_from_local_tf[r] = m_origin_shift * m_initial_poses[r];
+                m_anchor_locked.store(true, std::memory_order_release);
+            }
+            RCLCPP_INFO(
+                get_logger(),
+                "Locked effective anchor robot '%s' (configured='%s', origin_shift=(%.3f, %.3f, %.3f))",
+                m_effective_anchor.c_str(), m_anchor_robot.c_str(),
+                m_origin_shift.translation().x(),
+                m_origin_shift.translation().y(),
+                m_origin_shift.translation().z());
         }
         const unsigned char sym_ch = sym_it->second;
         auto &r_submaps = m_submaps[robot];
@@ -533,9 +624,10 @@ private:
         Eigen::Isometry3d init_global = Eigen::Isometry3d::Identity();
         if (r_submaps.empty())
         {
-            init_global = m_initial_poses[robot] * sm.local_pose;
+            const Eigen::Isometry3d effective_init = m_origin_shift * m_initial_poses[robot];
+            init_global = effective_init * sm.local_pose;
             gtsam::Vector6 sigmas;
-            if (robot == m_anchor_robot)
+            if (robot == m_effective_anchor)
                 sigmas << 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4;
             else
                 sigmas << m_soft_prior_rot, m_soft_prior_rot, m_soft_prior_rot,
@@ -811,8 +903,11 @@ private:
             latest_tfs = m_map_from_local_tf;
         }
         std::unordered_map<std::string, std::deque<LocalOdomSample>> odom_snapshot;
+        std::unordered_map<std::string, bool> peer_present_snapshot;
         if (m_peer_mask_enabled)
         {
+            for (const auto &r : m_robots)
+                peer_present_snapshot[r] = isRobotPresentOutsideGraph(r);
             std::lock_guard<std::mutex> odom_lock(m_odom_mutex);
             odom_snapshot = m_odom_history;
         }
@@ -834,6 +929,16 @@ private:
                 if (tf_it == latest_tfs.end())
                     continue;
                 const auto peer_rmap_it = m_submaps.find(peer);
+                const bool peer_has_submaps =
+                    (peer_rmap_it != m_submaps.end() && !peer_rmap_it->second.empty());
+                auto odom_it = odom_snapshot.find(peer);
+                const bool peer_has_odom =
+                    (odom_it != odom_snapshot.end() && !odom_it->second.empty());
+                const bool peer_present =
+                    peer_has_submaps || peer_has_odom ||
+                    (peer_present_snapshot.count(peer) > 0 && peer_present_snapshot.at(peer));
+                if (!peer_present)
+                    continue;
                 const float contact_h = static_cast<float>(
                     m_base_contact_height.count(peer) ? m_base_contact_height.at(peer) : 0.20);
 
@@ -885,8 +990,7 @@ private:
                 };
 
                 bool added_any = false;
-                auto odom_it = odom_snapshot.find(peer);
-                if (odom_it != odom_snapshot.end() && !odom_it->second.empty())
+                if (peer_has_odom)
                 {
                     const auto &hist = odom_it->second;
                     const LocalOdomSample *nearest = nullptr;
@@ -1770,6 +1874,7 @@ private:
         std::ostringstream oss;
         oss << std::fixed << std::setprecision(4);
         oss << "{\"global_frame\":\"" << jsonEscape(m_global_frame) << "\""
+            << ",\"anchor_robot\":\"" << jsonEscape(m_effective_anchor) << "\""
             << ",\"intra_loops\":" << m_intra_loop_count
             << ",\"inter_loops\":" << m_inter_loop_count
             << ",\"inter_icp_attempts\":" << m_inter_icp_attempts
@@ -1827,7 +1932,8 @@ private:
             {
                 std::lock_guard<std::mutex> lock(m_graph_mutex);
                 mf << "global_frame: " << m_global_frame << "\n";
-                mf << "anchor_robot: " << m_anchor_robot << "\n";
+                mf << "anchor_robot: " << m_effective_anchor << "\n";
+                mf << "configured_anchor_robot: " << m_anchor_robot << "\n";
                 mf << "intra_loops: " << m_intra_loop_count << "\n";
                 mf << "inter_loops: " << m_inter_loop_count << "\n";
                 mf << "global_points: " << global_copy.size() << "\n";
@@ -1858,6 +1964,10 @@ private:
     std::string m_global_frame;
     std::vector<std::string> m_robots;
     std::string m_anchor_robot;
+    bool m_dynamic_anchor_enabled = true;
+    std::atomic<bool> m_anchor_locked{false};
+    std::string m_effective_anchor;
+    Eigen::Isometry3d m_origin_shift = Eigen::Isometry3d::Identity();
     float m_map_voxel_size = 0.12f;
     float m_ground_voxel_size = 0.10f;
     double m_obstacle_ground_clearance = 0.16;
@@ -1901,6 +2011,7 @@ private:
     std::unordered_map<std::string, double> m_blind_spot_fill_radius;
 
     // Peer base_odom trajectory history (guarded by m_odom_mutex)
+    std::map<std::string, std::atomic<bool>> m_seen_odom;
     std::mutex m_odom_mutex;
     std::unordered_map<std::string, std::deque<LocalOdomSample>> m_odom_history;
 
