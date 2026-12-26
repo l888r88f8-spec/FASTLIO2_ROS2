@@ -181,6 +181,7 @@ struct StoredSubmap
     double start_stamp_sec = 0.0;
     double end_stamp_sec = 0.0;
     Eigen::Isometry3d local_pose = Eigen::Isometry3d::Identity();   // T_{map_local <- submap}
+    Eigen::Isometry3d odom_delta = Eigen::Isometry3d::Identity();   // T_{prev_submap <- this_submap}
     Eigen::Isometry3d global_pose = Eigen::Isometry3d::Identity();  // T_{map <- submap} (GTSAM optimized)
     Eigen::Vector3f bbox_min_local = Eigen::Vector3f::Zero();
     Eigen::Vector3f bbox_max_local = Eigen::Vector3f::Zero();
@@ -274,6 +275,10 @@ struct LoopEdgeRecord
     bool is_inter_robot = false;
     double fitness_m2 = 0.0;
     double inlier_ratio = 0.0;
+    Eigen::Isometry3d delta = Eigen::Isometry3d::Identity();
+    double sigma_r = 0.03;
+    double sigma_t = 0.08;
+    double sigma_z = 0.06;
 };
 
 class CoopMapMergerNode : public rclcpp::Node
@@ -354,6 +359,7 @@ public:
             m_initial_poses[r] = T_init;
             m_map_from_local_tf[r] = T_init;
             m_seen_odom.try_emplace(r, false);
+            m_has_submaps.try_emplace(r, false);
             m_last_inter_loop_submap[r] = -1000;
             RCLCPP_INFO(get_logger(),
                         "Registered robot '%s' (sym='%c', anchor=%s): init_map_from_local=(%.3f, %.3f, %.3f)",
@@ -547,10 +553,155 @@ private:
         }
     }
 
+    void resetRobotSubmapsLocked(const std::string &robot)
+    {
+        RCLCPP_WARN(
+            get_logger(),
+            "Detected PGO restart for robot '%s' (received submap #0 with %zu existing submaps); "
+            "clearing stale trajectory and rebuilding pose graph.",
+            robot.c_str(), m_submaps[robot].size());
+
+        m_submaps[robot].clear();
+        m_has_submaps.at(robot).store(false, std::memory_order_relaxed);
+        m_last_inter_loop_submap[robot] = -1000;
+        m_loop_edges.erase(
+            std::remove_if(
+                m_loop_edges.begin(), m_loop_edges.end(),
+                [&robot](const LoopEdgeRecord &e) {
+                    return e.robot_a == robot || e.robot_b == robot;
+                }),
+            m_loop_edges.end());
+
+        std::string surviving_robot;
+        for (const auto &r : m_robots)
+        {
+            if (r != robot && !m_submaps[r].empty())
+            {
+                surviving_robot = r;
+                break;
+            }
+        }
+
+        gtsam::ISAM2Params isam_params;
+        isam_params.relinearizeThreshold = 0.01;
+        isam_params.relinearizeSkip = 1;
+        m_isam2 = std::make_shared<gtsam::ISAM2>(isam_params);
+        m_intra_loop_count = 0;
+        m_inter_loop_count = 0;
+
+        if (surviving_robot.empty())
+        {
+            // No other robot has submaps: full clean reset & unlock anchor for fresh re-anchoring.
+            m_inter_icp_attempts = 0;
+            m_last_icp_fitness = 0.0;
+            m_last_icp_inlier_ratio = 0.0;
+            m_effective_anchor = m_anchor_robot;
+            m_origin_shift = Eigen::Isometry3d::Identity();
+            {
+                std::lock_guard<std::mutex> tf_lock(m_tf_mutex);
+                for (const auto &r : m_robots)
+                    m_map_from_local_tf[r] = m_initial_poses[r];
+                m_anchor_locked.store(false, std::memory_order_release);
+            }
+            return;
+        }
+
+        // Preserve surviving robot(s) in the current global frame. If the restarted robot
+        // was the effective anchor, transfer anchor authority to a surviving robot so the
+        // rebuilt pose graph remains fully constrained.
+        if (m_effective_anchor == robot)
+        {
+            m_effective_anchor = surviving_robot;
+            RCLCPP_INFO(
+                get_logger(),
+                "Transferred effective anchor from restarted '%s' to surviving '%s'",
+                robot.c_str(), m_effective_anchor.c_str());
+        }
+
+        gtsam::NonlinearFactorGraph rebuild_graph;
+        gtsam::Values rebuild_values;
+        for (const auto &[r, rmap] : m_submaps)
+        {
+            if (rmap.empty())
+                continue;
+            const unsigned char ch = m_robot_chars.at(r);
+            bool first = true;
+            std::uint32_t prev_id = 0;
+            for (const auto &[sid, sm] : rmap)
+            {
+                const gtsam::Symbol key(ch, sid);
+                rebuild_values.insert(key, isometryToGtsam(sm.global_pose));
+                if (first)
+                {
+                    gtsam::Vector6 sigmas;
+                    if (r == m_effective_anchor)
+                        sigmas << 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4;
+                    else
+                        sigmas << m_soft_prior_rot, m_soft_prior_rot, m_soft_prior_rot,
+                            m_soft_prior_xy, m_soft_prior_xy, m_soft_prior_z;
+                    rebuild_graph.add(gtsam::PriorFactor<gtsam::Pose3>(
+                        key, isometryToGtsam(sm.global_pose),
+                        gtsam::noiseModel::Diagonal::Sigmas(sigmas)));
+                    first = false;
+                }
+                else
+                {
+                    gtsam::Vector6 odom_sigmas;
+                    odom_sigmas << 0.015, 0.015, 0.015, 0.05, 0.05, 0.03;
+                    rebuild_graph.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                        gtsam::Symbol(ch, prev_id), key, isometryToGtsam(sm.odom_delta),
+                        gtsam::noiseModel::Diagonal::Sigmas(odom_sigmas)));
+                }
+                prev_id = sid;
+            }
+        }
+        for (const auto &e : m_loop_edges)
+        {
+            if (!m_submaps[e.robot_a].count(e.submap_a) || !m_submaps[e.robot_b].count(e.submap_b))
+                continue;
+            gtsam::Vector6 loop_sigmas;
+            loop_sigmas << e.sigma_r, e.sigma_r, e.sigma_r, e.sigma_t, e.sigma_t, e.sigma_z;
+            auto robust_noise = gtsam::noiseModel::Robust::Create(
+                gtsam::noiseModel::mEstimator::Huber::Create(1.345),
+                gtsam::noiseModel::Diagonal::Sigmas(loop_sigmas));
+            rebuild_graph.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                gtsam::Symbol(m_robot_chars.at(e.robot_a), e.submap_a),
+                gtsam::Symbol(m_robot_chars.at(e.robot_b), e.submap_b),
+                isometryToGtsam(e.delta),
+                robust_noise));
+            if (e.is_inter_robot)
+                ++m_inter_loop_count;
+            else
+                ++m_intra_loop_count;
+        }
+        if (!rebuild_values.empty())
+        {
+            m_isam2->update(rebuild_graph, rebuild_values);
+            m_isam2->update();
+            refreshEstimatesLocked();
+        }
+        {
+            std::lock_guard<std::mutex> tf_lock(m_tf_mutex);
+            m_map_from_local_tf[robot] = m_origin_shift * m_initial_poses[robot];
+        }
+    }
+
     void processSubmap(const interface::msg::LocalSubmap &msg)
     {
+        // Clear stale odom history before locking m_graph_mutex (preserving lock order
+        // m_odom_mutex -> m_graph_mutex) whenever a robot restarts PGO from submap #0.
+        if (msg.submap_id == 0)
+        {
+            auto hs_it = m_has_submaps.find(msg.robot_id);
+            if (hs_it != m_has_submaps.end() && hs_it->second.load(std::memory_order_relaxed))
+            {
+                std::lock_guard<std::mutex> odom_lock(m_odom_mutex);
+                m_odom_history[msg.robot_id].clear();
+            }
+        }
+
         std::set<std::string> present_snapshot;
-        if (!m_anchor_locked.load(std::memory_order_acquire))
+        if (!m_anchor_locked.load(std::memory_order_acquire) || msg.submap_id == 0)
         {
             for (const auto &r : m_robots)
             {
@@ -567,6 +718,11 @@ private:
         {
             RCLCPP_WARN(get_logger(), "Ignoring submap from unregistered robot '%s'", robot.c_str());
             return;
+        }
+        auto &r_submaps = m_submaps[robot];
+        if (msg.submap_id == 0 && !r_submaps.empty())
+        {
+            resetRobotSubmapsLocked(robot);
         }
         if (!m_anchor_locked.load(std::memory_order_acquire))
         {
@@ -593,7 +749,6 @@ private:
                 m_origin_shift.translation().z());
         }
         const unsigned char sym_ch = sym_it->second;
-        auto &r_submaps = m_submaps[robot];
         if (r_submaps.count(msg.submap_id))
         {
             RCLCPP_WARN(get_logger(), "Duplicate submap %s#%u ignored", robot.c_str(), msg.submap_id);
@@ -610,6 +765,7 @@ private:
                                  ? (sm.end_stamp_sec - 4.0)
                                  : std::prev(r_submaps.end())->second.end_stamp_sec;
         sm.local_pose = poseMsgToIsometry(msg.local_pose);
+        sm.odom_delta = poseMsgToIsometry(msg.odom_delta);
         sm.bbox_min_local = Eigen::Vector3f(msg.bbox_min_local[0], msg.bbox_min_local[1], msg.bbox_min_local[2]);
         sm.bbox_max_local = Eigen::Vector3f(msg.bbox_max_local[0], msg.bbox_max_local[1], msg.bbox_max_local[2]);
         sm.cloud = CloudType::Ptr(new CloudType);
@@ -662,7 +818,8 @@ private:
             new_factors.add(gtsam::BetweenFactor<gtsam::Pose3>(
                 gtsam::Symbol(sym_ch, msg.intra_loop_target_submap), key, isometryToGtsam(loop_delta), robust_noise));
             m_loop_edges.push_back(
-                {robot, msg.intra_loop_target_submap, robot, msg.submap_id, false, 0.0, 1.0});
+                {robot, msg.intra_loop_target_submap, robot, msg.submap_id, false, 0.0, 1.0,
+                 loop_delta, 0.03, 0.08, 0.06});
             ++m_intra_loop_count;
         }
 
@@ -673,6 +830,7 @@ private:
         m_isam2->update(new_factors, new_values);
         m_isam2->update();
         r_submaps.emplace(msg.submap_id, std::move(sm));
+        m_has_submaps.at(robot).store(true, std::memory_order_relaxed);
         refreshEstimatesLocked();
 
         // Check cross-robot AABB overlap & attempt coarse-to-fine ICP loop closure
@@ -851,7 +1009,8 @@ private:
         m_last_icp_fitness = fitness;
         m_last_icp_inlier_ratio = inlier_ratio;
         m_loop_edges.push_back(
-            {best_other, best_other_id, robot, submap_id, true, fitness, inlier_ratio});
+            {best_other, best_other_id, robot, submap_id, true, fitness, inlier_ratio,
+             T_between, sigma_r, sigma_t, sigma_t});
 
         RCLCPP_INFO(get_logger(),
                     "Accepted cross-robot loop #%zu: %s#%u <-> %s#%u (overlap=%.1fm2, fit=%.4f, inlier=%.2f, dt=%.2fm, dr=%.1fdeg)",
@@ -2012,6 +2171,7 @@ private:
 
     // Peer base_odom trajectory history (guarded by m_odom_mutex)
     std::map<std::string, std::atomic<bool>> m_seen_odom;
+    std::map<std::string, std::atomic<bool>> m_has_submaps;
     std::mutex m_odom_mutex;
     std::unordered_map<std::string, std::deque<LocalOdomSample>> m_odom_history;
 
