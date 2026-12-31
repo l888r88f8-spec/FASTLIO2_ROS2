@@ -407,14 +407,15 @@ private:
                 "Detected scan interruption or LIO reset (timeout=%d, jump=%d); auto-relocalizing from last known pose",
                 scan_timed_out ? 1 : 0, lio_jumped ? 1 : 0);
         }
-        if ((!initial_base_pose && !auto_relocalize_pose && !map_from_local) || !updateBaseExtrinsics())
+        if (!updateBaseExtrinsics())
             return;
 
         const auto effective_period = (auto_relocalize_pose && auto_relocalize_attempts >= 5)
                                           ? std::max(registration_period_, std::chrono::duration<double>(2.0))
                                           : registration_period_;
         CloudType::Ptr cloud;
-        if (received - last_registration >= effective_period)
+        if ((initial_base_pose || auto_relocalize_pose || map_from_local) &&
+            received - last_registration >= effective_period)
         {
             bool can_enqueue = false;
             {
@@ -471,19 +472,26 @@ private:
                 }
             }
         }
-        if (!map_from_local)
+        // Keep the raw measurement independent of the cooperative filter that consumes it.
+        std::optional<Eigen::Isometry3d> raw_base;
+        if (map_from_local)
+            raw_base = *map_from_local * *local_from_body * base_from_body_->inverse();
+
+        const auto nav_base = resolveTfPose(raw_base);
+        if (!nav_base || !publishTf(scan.header.stamp, *nav_base))
             return;
-        const Eigen::Isometry3d map_from_body = *map_from_local * *local_from_body;
-        const Eigen::Isometry3d map_from_base = map_from_body * base_from_body_->inverse();
-        if (!publishPose(scan.header.stamp, map_from_base))
-            return;
-        if (current_tracking_failures == 0)
+
+        if (raw_base)
         {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            if (generation == registration_generation_ && map_from_local_)
+            publishRawOdometry(scan.header.stamp, *raw_base);
+            if (current_tracking_failures == 0)
             {
-                last_valid_map_from_base_ = map_from_base;
-                last_valid_map_from_local_ = map_from_local_;
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (generation == registration_generation_ && map_from_local_)
+                {
+                    last_valid_map_from_base_ = raw_base;
+                    last_valid_map_from_local_ = map_from_local_;
+                }
             }
         }
         if (current_scan_pub_->get_subscription_count() > 0)
@@ -493,7 +501,7 @@ private:
                 cloud = std::make_shared<CloudType>();
                 pcl::fromROSMsg(scan, *cloud);
             }
-            publishScan(*cloud, scan.header.stamp, map_from_body);
+            publishScan(*cloud, scan.header.stamp, *nav_base * *base_from_body_);
         }
     }
 
@@ -637,30 +645,25 @@ private:
         }
     }
 
-    Eigen::Isometry3d resolveTfPose(const Eigen::Isometry3d &raw_map_from_base)
+    std::optional<Eigen::Isometry3d> resolveTfPose(
+        const std::optional<Eigen::Isometry3d> &raw_base)
     {
         if (!use_coop_fused_tf_ || !coop_fusion_active_.load())
-            return raw_map_from_base;
-        std::optional<Eigen::Isometry3d> fused;
-        Clock::time_point rx{};
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            fused = coop_fused_pose_;
-            rx = coop_fused_rx_;
-        }
-        if (!fused || rx == Clock::time_point{})
-            return raw_map_from_base;
-        const double age_s = std::chrono::duration<double>(Clock::now() - rx).count();
-        if (age_s > coop_fused_max_age_s_)
-            return raw_map_from_base;
-        // Use CI-fused (x, y, yaw) for navigation TF while preserving raw z / roll / pitch
-        Eigen::Isometry3d out = raw_map_from_base;
+            return raw_base;
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!coop_fused_pose_ ||
+            std::chrono::duration<double>(Clock::now() - coop_fused_rx_).count() > coop_fused_max_age_s_)
+            return raw_base;
+
+        // Fusion supplies planar pose. Keep the terrain attitude and height across ICP recovery.
+        const auto &fused = coop_fused_pose_;
+        Eigen::Isometry3d out = raw_base ? *raw_base : last_valid_map_from_base_.value_or(*fused);
         out.translation().x() = fused->translation().x();
         out.translation().y() = fused->translation().y();
         const double fused_yaw = std::atan2(fused->linear()(1, 0), fused->linear()(0, 0));
-        const double raw_yaw = std::atan2(raw_map_from_base.linear()(1, 0), raw_map_from_base.linear()(0, 0));
+        const double raw_yaw = std::atan2(out.linear()(1, 0), out.linear()(0, 0));
         const double dyaw = std::atan2(std::sin(fused_yaw - raw_yaw), std::cos(fused_yaw - raw_yaw));
-        out.linear() = Eigen::AngleAxisd(dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() * raw_map_from_base.linear();
+        out.linear() = Eigen::AngleAxisd(dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() * out.linear();
         return out;
     }
 
@@ -716,9 +719,8 @@ private:
         tf_broadcaster_->sendTransform(transform);
     }
 
-    bool publishPose(const builtin_interfaces::msg::Time &stamp, const Eigen::Isometry3d &map_from_base)
+    bool publishTf(const builtin_interfaces::msg::Time &stamp, const Eigen::Isometry3d &tf_map_from_base)
     {
-        const Eigen::Isometry3d tf_map_from_base = resolveTfPose(map_from_base);
         Eigen::Isometry3d map_from_parent = tf_map_from_base;
         if (!odom_frame_.empty())
         {
@@ -740,8 +742,14 @@ private:
         transform.child_frame_id = odom_frame_.empty() ? base_frame_ : odom_frame_;
         tf_broadcaster_->sendTransform(transform);
 
+        return true;
+    }
+
+    void publishRawOdometry(const builtin_interfaces::msg::Time &stamp, const Eigen::Isometry3d &map_from_base)
+    {
         Odometry odometry;
-        odometry.header = transform.header;
+        odometry.header.frame_id = map_frame_;
+        odometry.header.stamp = stamp;
         odometry.child_frame_id = base_frame_;
         odometry.pose.pose = tf2::toMsg(map_from_base);
         {
@@ -780,7 +788,6 @@ private:
             }
         }
         odometry_pub_->publish(odometry);
-        return true;
     }
 
     void publishIcpObservability(
